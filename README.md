@@ -42,4 +42,4 @@ source code, and there must be bugs. To make nsh practical for daily use, I need
 
 License
 -------
-CC0 or MIT. Choose whichever you prefer.
+MIT or Apache-2.0. Choose whichever you prefer.

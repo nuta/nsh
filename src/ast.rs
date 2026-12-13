@@ -1,0 +1,124 @@
+use std::cell::OnceCell;
+use std::rc::Rc;
+
+use crate::word::Word;
+
+/// Commands separated by `;`, `&`, or newlines.
+pub type List = Vec<Item>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub and_or: AndOr,
+    /// Terminated by `&`.
+    pub background: bool,
+}
+
+/// Pipelines joined by `&&` and `||`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AndOr {
+    pub first: Pipeline,
+    pub rest: Vec<(Connector, Pipeline)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Connector {
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pipeline {
+    /// Prefixed by `!`.
+    pub bang: bool,
+    pub commands: Vec<Command>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Simple(SimpleCommand),
+    Compound(Compound, Vec<Redirect>),
+    FuncDef(String, Rc<Command>),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SimpleCommand {
+    pub assigns: Vec<Assign>,
+    pub words: Vec<Word>,
+    pub redirects: Vec<Redirect>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assign {
+    pub name: String,
+    pub value: Word,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Compound {
+    /// `{ list; }`
+    Brace(List),
+    /// `( list )`
+    Subshell(List),
+    For {
+        var: String,
+        /// `None` if `in` is omitted (iterates over `"$@"`).
+        words: Option<Vec<Word>>,
+        body: List,
+    },
+    Case {
+        word: Word,
+        items: Vec<CaseItem>,
+    },
+    If {
+        /// `if`/`elif` conditions and their bodies.
+        branches: Vec<(List, List)>,
+        else_body: Option<List>,
+    },
+    While {
+        cond: List,
+        body: List,
+        /// `until` loop: runs while the condition fails.
+        until: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaseItem {
+    pub patterns: Vec<Word>,
+    pub body: List,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Redirect {
+    /// The explicit fd number like `2` in `2>file`.
+    pub fd: Option<i32>,
+    pub op: RedirOp,
+    pub target: RedirTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RedirOp {
+    /// `<`
+    Input,
+    /// `>`
+    Output,
+    /// `>>`
+    Append,
+    /// `>|`
+    Clobber,
+    /// `<>`
+    ReadWrite,
+    /// `<&`
+    DupInput,
+    /// `>&`
+    DupOutput,
+    /// `<<` and `<<-`
+    HereDoc,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RedirTarget {
+    Word(Word),
+    /// Filled in once the lexer reads the body after the next newline.
+    HereDoc(Rc<OnceCell<Word>>),
+}

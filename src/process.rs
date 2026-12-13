@@ -1,565 +1,288 @@
-use crate::builtins::{InternalCommandContext, InternalCommandError, INTERNAL_COMMANDS};
-use crate::eval::*;
-use crate::expand::*;
-use crate::parser;
-use crate::shell::Shell;
-use crate::utils::FdFile;
-use crate::variable::Value;
-use failure::Error;
-use nix::sys::signal::{kill, sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
-use nix::sys::termios::{tcgetattr, tcsetattr, SetArg::TCSADRAIN, Termios};
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
-use nix::unistd::{close, dup2, execv, fork, getpid, setpgid, tcsetpgrp, ForkResult, Pid};
-use std::cell::RefCell;
+//! Processes: fork, exec, wait, and pipes.
 use std::ffi::CString;
-use std::fmt;
-use std::fs::OpenOptions;
-use std::hash::{Hash, Hasher};
-use std::os::unix::io::IntoRawFd;
-use std::os::unix::io::RawFd;
-use std::rc::Rc;
+use std::os::unix::ffi::OsStrExt;
 
-type Result<I> = std::result::Result<I, Error>;
+use crate::io;
+use crate::shell::Shell;
+use crate::shell::Unwind;
 
-fn kill_process_group(pgid: Pid, signal: Signal) -> Result<()> {
-    kill(Pid::from_raw(-pgid.as_raw()), signal).map_err(Error::from)
+pub enum Fork {
+    Child,
+    Parent(i32),
 }
 
-fn move_fd(src: RawFd, dst: RawFd) {
-    if src != dst {
-        dup2(src, dst).expect("failed to dup2");
-        close(src).expect("failed to close");
-    }
-}
-
-pub fn wait_child(pid: Pid) -> Result<i32> {
-    let wait_status = waitpid(pid, None)?;
-    match wait_status {
-        WaitStatus::Exited(_, status) => Ok(status),
-        // TODO: Handle errors.
-        _ => {
-            let err = format_err!("waitpid returned an unexpected value: {:?}", wait_status);
-
-            warn!("waitpid: {}", err);
-            Err(err)
-        }
-    }
-}
-
-/// The exit status or reason why the command exited.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum ExitStatus {
-    ExitedWith(i32),
-    Running(Pid /* pgid */),
-    Break,
-    Continue,
-    Return,
-    // The command is not executed because of `noexec`.
-    NoExec,
-}
-
-/// The process execution environment.
-#[derive(Debug, Copy, Clone)]
-pub struct Context {
-    pub stdin: RawFd,
-    pub stdout: RawFd,
-    pub stderr: RawFd,
-    pub pgid: Option<Pid>,
-    /// The process should be executed in background.
-    pub background: bool,
-    /// Is the shell interactive?
-    pub interactive: bool,
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum ProcessState {
-    Running,
-    /// Contains the exit status.
-    Completed(i32),
-    /// Suspended (Ctrl-Z).
-    Stopped(Pid),
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub struct JobId(usize);
-
-impl JobId {
-    pub fn new(id: usize) -> JobId {
-        JobId(id)
-    }
-}
-
-impl fmt::Display for JobId {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
-/// Represents a job.
-/// See https://www.gnu.org/software/libc/manual/html_node/Implementing-a-Shell.html
-pub struct Job {
-    id: JobId,
-    pub pgid: Pid,
-    pub cmd: String,
-    // TODO: Remove entries in shell.states on destruction.
-    pub processes: Vec<Pid>,
-    pub termios: RefCell<Option<Termios>>,
-}
-
-impl Job {
-    pub fn new(id: JobId, pgid: Pid, cmd: String, processes: Vec<Pid>) -> Job {
-        Job {
-            id,
-            pgid,
-            cmd,
-            processes,
-            termios: RefCell::new(None),
-        }
+pub fn fork() -> Result<Fork, Unwind> {
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        io::error(&format!("fork: {}", io::last_error()));
+        return Err(Unwind::Error);
     }
 
-    #[inline]
-    pub fn id(&self) -> JobId {
-        self.id
-    }
-
-    #[inline]
-    pub fn cmd(&self) -> &str {
-        self.cmd.as_str()
-    }
-
-    pub fn state(&self, shell: &Shell) -> &'static str {
-        if self.completed(shell) {
-            "done"
-        } else if self.stopped(shell) {
-            "stopped"
-        } else {
-            "running"
-        }
-    }
-
-    pub fn completed(&self, shell: &Shell) -> bool {
-        self.processes.iter().all(|pid| {
-            let state = shell.get_process_state(*pid).unwrap();
-            matches!(state, ProcessState::Completed(_))
-        })
-    }
-
-    pub fn stopped(&self, shell: &Shell) -> bool {
-        self.processes.iter().all(|pid| {
-            let state = shell.get_process_state(*pid).unwrap();
-            matches!(state, ProcessState::Stopped(_))
-        })
-    }
-}
-
-impl PartialEq for Job {
-    fn eq(&self, other: &Job) -> bool {
-        self.id == other.id
-    }
-}
-
-impl Eq for Job {}
-
-impl Hash for Job {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-    }
-}
-
-pub fn continue_job(shell: &mut Shell, job: &Rc<Job>, background: bool) {
-    // Mark all stopped processes as running.
-    for proc in &job.processes {
-        if let ProcessState::Stopped(_) = shell.get_process_state(*proc).unwrap() {
-            shell.set_process_state(*proc, ProcessState::Running);
-        }
-    }
-
-    if background {
-        run_in_background(shell, job, true);
+    if pid == 0 {
+        Ok(Fork::Child)
     } else {
-        run_in_foreground(shell, job, true);
+        Ok(Fork::Parent(pid))
     }
 }
 
-/// Put the given pgid (job) into the foreground.
-fn set_terminal_process_group(pgid: Pid) {
-    tcsetpgrp(0, pgid).expect("failed to tcsetpgrp");
-}
-
-fn restore_terminal_attrs(termios: &Termios) {
-    tcsetattr(0, TCSADRAIN, termios).expect("failed to tcsetattr");
-}
-
-pub fn run_in_foreground(shell: &mut Shell, job: &Rc<Job>, sigcont: bool) -> ProcessState {
-    shell.last_fore_job = Some(job.clone());
-    shell.background_jobs_mut().remove(job);
-    set_terminal_process_group(job.pgid);
-
-    if sigcont {
-        if let Some(ref termios) = *job.termios.borrow() {
-            restore_terminal_attrs(termios);
-        }
-        kill_process_group(job.pgid, Signal::SIGCONT).expect("failed to kill(SIGCONT)");
-        trace!("sent sigcont");
+/// Returns (read end, write end).
+pub fn pipe() -> Result<(i32, i32), Unwind> {
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+        io::error(&format!("pipe: {}", io::last_error()));
+        return Err(Unwind::Error);
     }
 
-    // Wait for the job to exit or stop.
-    let status = wait_for_job(shell, job);
-
-    // Save the current terminal status.
-    job.termios
-        .replace(Some(tcgetattr(0).expect("failed to tcgetattr")));
-
-    // Go back into the shell.
-    set_terminal_process_group(shell.shell_pgid);
-    restore_terminal_attrs(shell.shell_termios.as_ref().unwrap());
-
-    status
+    Ok((fds[0], fds[1]))
 }
 
-pub fn run_in_background(shell: &mut Shell, job: &Rc<Job>, sigcont: bool) {
-    shell.set_last_back_job(job.clone());
-    shell.background_jobs_mut().insert(job.clone());
-
-    if sigcont {
-        kill_process_group(job.pgid, Signal::SIGCONT).expect("failed to kill(SIGCONT)");
+pub fn dup2(from: i32, to: i32) {
+    unsafe {
+        libc::dup2(from, to);
     }
 }
 
-pub fn destroy_job(shell: &mut Shell, job: &Rc<Job>) {
-    // TODO: Remove processes from shell.pid_job_mapping
-    // TODO: I suppose this function should be Drop::drop().
-
-    if shell.background_jobs_mut().remove(job) {
-        // The job was a background job. Notify the user that the job
-        // has finished.
-        println!("[{}] Done: {}", job.id, job.cmd);
-    }
-
-    shell.jobs_mut().remove(&job.id).unwrap();
-
-    if let Some(ref last_job) = shell.last_fore_job {
-        if job.id == last_job.id {
-            shell.last_fore_job = None;
-        }
+pub fn close(fd: i32) {
+    unsafe {
+        libc::close(fd);
     }
 }
 
-/// Checks if background jobs have been terminated and notify the user that some jobs
-/// have been finished.
-pub fn check_background_jobs(shell: &mut Shell) {
-    while let Some(pid) = wait_for_any_process(shell, true) {
-        let job = shell.get_job_by_pid(pid).unwrap().clone();
-        if job.completed(shell) {
-            destroy_job(shell, &job);
-        } else if job.stopped(shell) {
-            println!("[{}] Done: {}", job.id, job.cmd);
-        }
+/// Moves `fd` to `to` (if they differ).
+pub fn move_fd(fd: i32, to: i32) {
+    if fd != to {
+        dup2(fd, to);
+        close(fd);
     }
 }
 
-/// Waits for all processes in the job to exit. Note that the job will be
-/// deleted from `shell` if the process has exited.
-pub fn wait_for_job(shell: &mut Shell, job: &Rc<Job>) -> ProcessState {
+/// Converts a wait status into an exit status.
+pub fn decode_status(status: i32) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        128 + libc::WSTOPSIG(status)
+    }
+}
+
+/// Reads everything from `fd` until EOF.
+pub fn read_all(fd: i32) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut buf = [0u8; 4096];
     loop {
-        if job.completed(shell) || job.stopped(shell) {
+        let n = io::read(fd, &mut buf);
+        if n == 0 {
             break;
         }
 
-        wait_for_any_process(shell, false);
+        output.extend_from_slice(&buf[..n]);
     }
 
-    // Get the exit status of the last process.
-    let state = shell
-        .get_process_state(*job.processes.iter().last().unwrap())
-        .cloned();
+    output
+}
 
-    match state {
-        Some(ProcessState::Completed(_)) => {
-            // Remove the job and processes from the list.
-            destroy_job(shell, job);
-            state.unwrap()
+impl Shell {
+    /// Waits for a child process and returns its exit status.
+    pub fn wait_pid(&mut self, pid: i32) -> i32 {
+        loop {
+            let mut status = 0;
+            let ret = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if ret < 0 {
+                if io::last_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+
+                // Already reaped (e.g. by `reap_jobs`).
+                return self.job_status(pid).unwrap_or(127);
+            }
+
+            let status = decode_status(status);
+            self.record_job_status(pid, status);
+            return status;
         }
-        Some(ProcessState::Stopped(_)) => {
-            print_err!("[{}] Stopped: {}", job.id, job.cmd);
-            state.unwrap()
+    }
+
+    /// Collects terminated background processes without blocking.
+    pub fn reap_jobs(&mut self) {
+        loop {
+            let mut status = 0;
+            let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            if pid <= 0 {
+                break;
+            }
+
+            self.record_job_status(pid, decode_status(status));
         }
-        _ => unreachable!(),
+    }
+
+    fn record_job_status(&mut self, pid: i32, status: i32) {
+        for job in &mut self.jobs {
+            // A job's status is the status of its last process.
+            if job.pids.last() == Some(&pid) {
+                job.status = Some(status);
+            }
+        }
+    }
+
+    pub fn job_status(&self, pid: i32) -> Option<i32> {
+        for job in &self.jobs {
+            if job.pids.contains(&pid) {
+                return job.status;
+            }
+        }
+
+        None
+    }
+
+    /// Prepares the state of a forked child process.
+    pub fn enter_subshell(&mut self) {
+        // Traps are reset in a subshell, except for ignored signals.
+        let mut reset = Vec::new();
+        for (sig, action) in &self.traps {
+            if !action.is_empty() {
+                reset.push(*sig);
+            }
+        }
+
+        for sig in reset {
+            self.traps.remove(&sig);
+            if sig != 0 {
+                crate::signal::set_default(sig);
+            }
+        }
+
+        if self.interactive {
+            crate::signal::reset_interactive();
+        }
+
+        self.in_subshell = true;
+        self.interactive = false;
+        self.jobs.clear();
+    }
+
+    /// Exits a forked child process.
+    pub fn exit_child(&mut self, _result: Result<(), Unwind>) -> ! {
+        self.run_exit_trap();
+        unsafe { libc::_exit(self.status & 0xff) }
+    }
+
+    /// Replaces the current process with an external command.
+    pub fn exec_external(&mut self, argv: &[Vec<u8>]) -> ! {
+        let env = self.env();
+        let mut args = Vec::new();
+        for arg in argv {
+            args.push(to_cstring(arg));
+        }
+
+        // A name with a slash is a path; otherwise search PATH.
+        let name = &argv[0];
+        let candidates = if name.contains(&b'/') {
+            vec![name.clone()]
+        } else {
+            self.path_candidates(name)
+        };
+
+        let mut error = libc::ENOENT;
+        for candidate in &candidates {
+            let errno = execve(candidate, &args, &env);
+
+            // Not an executable format: run it as a shell script.
+            if errno == libc::ENOEXEC {
+                let mut script_args = vec![to_cstring(&self.self_exe), to_cstring(candidate)];
+                script_args.extend_from_slice(&args[1..]);
+                execve(&self.self_exe, &script_args, &env);
+            }
+
+            if errno != libc::ENOENT && errno != libc::ENOTDIR {
+                error = errno;
+            }
+        }
+
+        let name = String::from_utf8_lossy(name);
+        if error == libc::ENOENT {
+            io::error(&format!("{}: not found", name));
+            unsafe { libc::_exit(127) }
+        }
+
+        io::error(&format!("{}: {}", name, io::strerror(error)));
+        unsafe { libc::_exit(126) }
+    }
+
+    /// Finds a command in PATH. Returns its path.
+    pub fn find_in_path(&self, name: &[u8]) -> Option<Vec<u8>> {
+        for candidate in self.path_candidates(name) {
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+
+        None
+    }
+
+    /// Returns `dir/name` for each directory in PATH.
+    fn path_candidates(&self, name: &[u8]) -> Vec<Vec<u8>> {
+        let path = self.get_var("PATH").unwrap_or(b"/usr/bin:/bin");
+        let mut candidates = Vec::new();
+        for dir in io::split(path, b':') {
+            // An empty entry means the current directory.
+            let mut candidate = dir.to_vec();
+            if candidate.is_empty() {
+                candidate.push(b'.');
+            }
+
+            candidate.push(b'/');
+            candidate.extend_from_slice(name);
+            candidates.push(candidate);
+        }
+
+        candidates
     }
 }
 
-/// Waits for an *any* process, i.e. `waitpid(-1)`, and then updates
-/// the process state recorded in the `shell`. Returns `None` it
-/// would block.
-pub fn wait_for_any_process(shell: &mut Shell, no_block: bool) -> Option<Pid> {
-    let options = if no_block {
-        WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG
-    } else {
-        WaitPidFlag::WUNTRACED
-    };
+/// Calls execve(2). Returns errno on failure.
+fn execve(path: &[u8], args: &[CString], env: &[CString]) -> i32 {
+    let path = to_cstring(path);
+    let mut argv = Vec::new();
+    for arg in args {
+        argv.push(arg.as_ptr());
+    }
 
-    let result = waitpid(None, Some(options));
-    let (pid, state) = match result {
-        Ok(WaitStatus::Exited(pid, status)) => {
-            trace!("exited: pid={} status={}", pid, status);
-            (pid, ProcessState::Completed(status))
-        }
-        Ok(WaitStatus::Signaled(pid, _signal, _)) => {
-            // The `pid` process has been killed by `_signal`.
-            (pid, ProcessState::Completed(-1))
-        }
-        Ok(WaitStatus::Stopped(pid, _signal)) => (pid, ProcessState::Stopped(pid)),
-        Err(nix::errno::Errno::ECHILD) | Ok(WaitStatus::StillAlive) => {
-            // No childs to be reported.
-            return None;
-        }
-        status => {
-            panic!("unexpected waitpid event: {:?}", status);
-        }
-    };
+    argv.push(std::ptr::null());
 
-    shell.set_process_state(pid, state);
-    Some(pid)
+    let mut envp = Vec::new();
+    for entry in env {
+        envp.push(entry.as_ptr());
+    }
+
+    envp.push(std::ptr::null());
+    unsafe {
+        libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+    }
+
+    io::last_error().raw_os_error().unwrap_or(libc::ENOENT)
 }
 
-/// Spawn a child process and execute a command.
-pub fn run_external_command(
-    shell: &mut Shell,
-    ctx: &Context,
-    argv: Vec<String>,
-    redirects: &[parser::Redirection],
-    assignments: &[parser::Assignment],
-) -> Result<ExitStatus> {
-    let mut fds = Vec::new();
-    for r in redirects {
-        match r.target {
-            parser::RedirectionType::Fd(ref fd) => {
-                fds.push((*fd, r.fd as RawFd));
-            }
-            parser::RedirectionType::File(ref wfilepath) => {
-                let mut options = OpenOptions::new();
-                match &r.direction {
-                    parser::RedirectionDirection::Input => {
-                        options.read(true);
-                    }
-                    parser::RedirectionDirection::Output => {
-                        options.write(true).create(true);
-                    }
-                    parser::RedirectionDirection::Append => {
-                        options.write(true).append(true);
-                    }
-                };
-
-                trace!("redirection: options={:?}", options);
-                let filepath = expand_word_into_string(shell, wfilepath)?;
-                if let Ok(file) = options.open(&filepath) {
-                    fds.push((file.into_raw_fd(), r.fd as RawFd))
-                } else {
-                    warn!("failed to open file: `{}'", filepath);
-                    return Ok(ExitStatus::ExitedWith(1));
-                }
-            }
-            parser::RedirectionType::HereDoc(ref heredoc) => {
-                fds.push((evaluate_heredoc(shell, heredoc)?, r.fd as RawFd))
-            }
-            parser::RedirectionType::UnresolvedHereDoc(_) => {
-                // must be resolved in the parser
-                unreachable!()
-            }
+pub fn to_cstring(bytes: &[u8]) -> CString {
+    // NUL bytes cannot be passed; truncate at the first one.
+    let mut end = bytes.len();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == 0 {
+            end = i;
+            break;
         }
     }
 
-    // Use provided (e.g. pipeline) stdin/stdout/stderr if no redirections speicfied.
-    if !fds.iter().any(|(_, dst)| *dst == 0) {
-        fds.push((ctx.stdin, 0));
-    }
-    if !fds.iter().any(|(_, dst)| *dst == 1) {
-        fds.push((ctx.stdout, 1));
-    }
-    if !fds.iter().any(|(_, dst)| *dst == 2) {
-        fds.push((ctx.stderr, 2));
-    }
-
-    // Determine the absolute path of the command.
-    let argv0 = if argv[0].starts_with('/') || argv[0].starts_with("./") {
-        CString::new(argv[0].as_str())?
-    } else {
-        match shell.path_table().lookup(&argv[0]) {
-            Some(path) => CString::new(path)?,
-            None => {
-                print_err!("command not found `{}'", argv[0]);
-                return Ok(ExitStatus::ExitedWith(1));
-            }
-        }
-    };
-
-    // Construct CString argv.
-    let mut args = Vec::new();
-    for arg in argv {
-        args.push(CString::new(arg)?);
-    }
-
-    // Spawn a child.
-    match unsafe { fork() }.expect("failed to fork") {
-        ForkResult::Parent { child } => Ok(ExitStatus::Running(child)),
-        ForkResult::Child => {
-            // Create or join a process group.
-            if ctx.interactive {
-                let pid = getpid();
-                let pgid = match ctx.pgid {
-                    Some(pgid) => {
-                        setpgid(pid, pgid).expect("failed to setpgid");
-                        pgid
-                    }
-                    None => {
-                        setpgid(pid, pid).expect("failed to setpgid");
-                        pid
-                    }
-                };
-
-                if !ctx.background {
-                    set_terminal_process_group(pgid);
-                    restore_terminal_attrs(shell.shell_termios.as_ref().unwrap());
-                }
-
-                // Accept job-control-related signals (refer https://www.gnu.org/software/libc/manual/html_node/Launching-Jobs.html)
-                let action = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
-                unsafe {
-                    sigaction(Signal::SIGINT, &action).expect("failed to sigaction");
-                    sigaction(Signal::SIGQUIT, &action).expect("failed to sigaction");
-                    sigaction(Signal::SIGTSTP, &action).expect("failed to sigaction");
-                    sigaction(Signal::SIGTTIN, &action).expect("failed to sigaction");
-                    sigaction(Signal::SIGTTOU, &action).expect("failed to sigaction");
-                    sigaction(Signal::SIGCHLD, &action).expect("failed to sigaction");
-                }
-            }
-
-            // Initialize stdin/stdout/stderr and redirections.
-            for (src, dst) in fds {
-                move_fd(src, dst);
-            }
-
-            // Set exported variables.
-            for name in shell.exported_names() {
-                if let Some(var) = shell.get(name) {
-                    std::env::set_var(name, var.as_str());
-                }
-            }
-
-            // Load assignments.
-            for assignment in assignments {
-                let value = evaluate_initializer(shell, &assignment.initializer)
-                    .expect("failed to evaluate the initializer");
-                match value {
-                    Value::String(s) => std::env::set_var(&assignment.name, s),
-                    Value::Array(_) => {
-                        print_err!("Array assignments in a command is not supported.");
-                        std::process::exit(1);
-                    }
-                    Value::Function(_) => (),
-                }
-            }
-
-            let args: Vec<&std::ffi::CStr> = args.iter().map(|s| s.as_c_str()).collect();
-            match execv(&argv0, &args) {
-                Ok(_) => {
-                    unreachable!();
-                }
-                Err(nix::errno::Errno::EACCES) => {
-                    print_err!("Failed to exec {:?} (EACCESS). chmod(1) may help.", argv0);
-                    std::process::exit(1);
-                }
-                Err(err) => {
-                    print_err!("Failed to exec {:?} ({})", argv0, err);
-                    std::process::exit(1);
-                }
-            }
-        }
-    }
+    CString::new(&bytes[..end]).unwrap()
 }
 
-/// Runs an internal (builtin) command.
-pub fn run_internal_command(
-    shell: &mut Shell,
-    argv: &[String],
-    mut stdin: RawFd,
-    mut stdout: RawFd,
-    mut stderr: RawFd,
-    redirects: &[parser::Redirection],
-) -> Result<ExitStatus> {
-    let func = match INTERNAL_COMMANDS.get(argv[0].as_str()) {
-        Some(func) => func,
-        _ => return Err(Error::from(InternalCommandError::NotFound)),
+pub fn is_executable_file(path: &[u8]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(meta) = std::fs::metadata(std::ffi::OsStr::from_bytes(path)) else {
+        return false;
     };
 
-    let mut opened_fds = Vec::new();
-    for r in redirects {
-        match r.target {
-            parser::RedirectionType::Fd(ref fd) => match r.fd {
-                0 => stdin = *fd,
-                1 => stdout = *fd,
-                2 => stderr = *fd,
-                _ => (),
-            },
-            parser::RedirectionType::File(ref wfilepath) => {
-                let mut options = OpenOptions::new();
-                match &r.direction {
-                    parser::RedirectionDirection::Input => {
-                        options.read(true);
-                    }
-                    parser::RedirectionDirection::Output => {
-                        options.write(true).create(true);
-                    }
-                    parser::RedirectionDirection::Append => {
-                        options.write(true).append(true);
-                    }
-                };
-
-                trace!("redirection: options={:?}", options);
-                let filepath = expand_word_into_string(shell, wfilepath)?;
-                if let Ok(file) = options.open(&filepath) {
-                    let src = file.into_raw_fd();
-                    let dst = r.fd as RawFd;
-                    opened_fds.push(src);
-                    match dst {
-                        0 => stdin = src,
-                        1 => stdout = src,
-                        2 => stderr = src,
-                        _ => (),
-                    }
-                } else {
-                    warn!("failed to open file: `{}'", filepath);
-                    return Err(Error::from(InternalCommandError::BadRedirection));
-                }
-            }
-            parser::RedirectionType::HereDoc(ref heredoc) => {
-                let pipe_out = evaluate_heredoc(shell, heredoc)?;
-                match r.fd {
-                    0 => stdin = pipe_out,
-                    _ => unreachable!(),
-                }
-
-                opened_fds.push(pipe_out);
-            }
-            parser::RedirectionType::UnresolvedHereDoc(_) => {
-                // must be resolved in the parser
-                unreachable!()
-            }
-        }
-    }
-
-    let result = func(&mut InternalCommandContext {
-        argv,
-        shell,
-        stdin: FdFile::new(stdin),
-        stdout: FdFile::new(stdout),
-        stderr: FdFile::new(stderr),
-    });
-
-    // Close redirections.
-    for fd in opened_fds {
-        close(fd).expect("failed to close");
-    }
-
-    Ok(result)
+    meta.is_file() && meta.permissions().mode() & 0o111 != 0
 }
