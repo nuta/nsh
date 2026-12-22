@@ -1,367 +1,542 @@
-use crate::eval::eval;
-use crate::history::History;
-use crate::parser;
-use crate::path::PathTable;
-use crate::process::{ExitStatus, Job, JobId, ProcessState};
-use crate::variable::{Frame, Value, Variable};
-use nix::sys::termios::{tcgetattr, Termios};
-use nix::unistd::{getpid, Pid};
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::prelude::*;
-use std::os::unix::io::RawFd;
-use std::path::{Path, PathBuf};
+//! The shell state: variables, functions, aliases, options, and so on.
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::CString;
+use std::fmt;
+use std::process;
 use std::rc::Rc;
+use std::str;
 
-/// A isolated shell execution environment.
-pub struct Shell {
-    /// The shell's pgid.
-    pub shell_pgid: Pid,
-    /// Whether the shell is interactive.
-    pub interactive: bool,
-    /// $0
-    pub script_name: String,
-    /// A saved terminal state.
-    pub shell_termios: Option<Termios>,
+use crate::ast::Command;
+use crate::job::Job;
+use crate::lexer::Aliases;
+use crate::redirect::SavedFd;
 
-    /// Command histroy.
-    history: History,
-    /// `$PATH`
-    path_table: PathTable,
-    /// `$?`
-    last_status: i32,
-    /// `$!`
-    last_back_job: Option<Rc<Job>>,
+/// How a non-local exit unwinds the evaluator.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Unwind {
+    /// `break n`
+    Break(usize),
+    /// `continue n`
+    Continue(usize),
+    /// `return`
+    Return,
+    /// `exit`, or the end of a subshell.
+    Exit,
+    /// An error which exits a non-interactive shell (POSIX 2.8.1).
+    Error,
+    /// Ctrl-C (SIGINT without a trap) in an interactive shell: abandons the
+    /// current command line and goes back to the prompt.
+    Interrupt,
+}
 
-    /// Global scope.
-    global: Frame,
-    /// Local scopes (variables declared with `local').
-    frames: Vec<Frame>,
-    /// Exported variable names.
-    exported: HashSet<String>,
-    /// Alias (`alias(1)`).
-    aliases: HashMap<String, String>,
+pub type Res = Result<(), Unwind>;
 
-    /// `set -e`
+#[derive(Debug, Clone, Default)]
+pub struct Var {
+    /// `None` if declared (e.g. by `export x`) but not set.
+    pub value: Option<Vec<u8>>,
+    pub exported: bool,
+    pub readonly: bool,
+}
+
+/// An error from setting or unsetting a variable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VarError {
+    /// The variable is read-only.
+    ReadOnly(String),
+}
+
+impl fmt::Display for VarError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VarError::ReadOnly(name) => write!(f, "{}: cannot change read-only variable", name),
+        }
+    }
+}
+
+impl std::error::Error for VarError {}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Options {
+    pub allexport: bool,
     pub errexit: bool,
-    /// `set -u`
-    pub nounset: bool,
-    /// `set -n`
+    pub noglob: bool,
     pub noexec: bool,
+    pub noclobber: bool,
+    pub nounset: bool,
+    pub pipefail: bool,
+    pub verbose: bool,
+    pub xtrace: bool,
+    pub monitor: bool,
+    pub notify: bool,
+    pub ignoreeof: bool,
+    pub nolog: bool,
+    /// `-h`: commands are looked up on every use anyway, so this has no
+    /// effect.
+    pub hashall: bool,
+    pub vi: bool,
+    pub emacs: bool,
+}
 
-    /// Jobs.
-    jobs: HashMap<JobId, Rc<Job>>,
-    /// Background jobs.
-    background_jobs: HashSet<Rc<Job>>,
-    /// The current process states spawned by the shell.
-    states: HashMap<Pid, ProcessState>,
-    /// The mapping from a pid (not job's pgid) to its job.
-    pid_job_mapping: HashMap<Pid, Rc<Job>>,
-    /// A stack of pathes maintained by pushd(1) / popd(1).
-    cd_stack: Vec<String>,
+/// Option names for `set -o` and their single-letter flags.
+pub const OPTION_NAMES: &[(&str, Option<char>)] = &[
+    ("allexport", Some('a')),
+    ("notify", Some('b')),
+    ("noclobber", Some('C')),
+    ("errexit", Some('e')),
+    ("noglob", Some('f')),
+    ("hashall", Some('h')),
+    ("monitor", Some('m')),
+    ("noexec", Some('n')),
+    ("nounset", Some('u')),
+    ("pipefail", None),
+    ("verbose", Some('v')),
+    ("xtrace", Some('x')),
+    ("ignoreeof", None),
+    ("nolog", None),
+    ("vi", None),
+    ("emacs", None),
+];
 
-    // TODO: Remove this field or make it private.
-    pub last_fore_job: Option<Rc<Job>>,
+impl Options {
+    /// Returns the value of an option by name, like `errexit`.
+    pub fn get(&self, name: &str) -> Option<bool> {
+        // Options are just bools, so reuse `flag_mut` on a copy.
+        let mut copy = *self;
+        let flag = copy.flag_mut(name)?;
+        Some(*flag)
+    }
+
+    /// Sets an option by name (`set -o name`). Returns false if there's no
+    /// such option.
+    pub fn set_by_name(&mut self, name: &str, enable: bool) -> bool {
+        let Some(flag) = self.flag_mut(name) else {
+            return false;
+        };
+
+        *flag = enable;
+        true
+    }
+
+    /// Sets an option by its letter (`set -x`). Returns false if there's no
+    /// such option.
+    pub fn set_by_letter(&mut self, letter: u8, enable: bool) -> bool {
+        for (name, option_letter) in OPTION_NAMES {
+            if *option_letter == Some(letter as char) {
+                return self.set_by_name(name, enable);
+            }
+        }
+
+        false
+    }
+
+    fn flag_mut(&mut self, name: &str) -> Option<&mut bool> {
+        let flag = match name {
+            "allexport" => &mut self.allexport,
+            "notify" => &mut self.notify,
+            "noclobber" => &mut self.noclobber,
+            "errexit" => &mut self.errexit,
+            "noglob" => &mut self.noglob,
+            "hashall" => &mut self.hashall,
+            "monitor" => &mut self.monitor,
+            "noexec" => &mut self.noexec,
+            "nounset" => &mut self.nounset,
+            "pipefail" => &mut self.pipefail,
+            "verbose" => &mut self.verbose,
+            "xtrace" => &mut self.xtrace,
+            "ignoreeof" => &mut self.ignoreeof,
+            "nolog" => &mut self.nolog,
+            "vi" => &mut self.vi,
+            "emacs" => &mut self.emacs,
+            _ => return None,
+        };
+
+        Some(flag)
+    }
+}
+
+/// The default PATH used when PATH is unset or by `command -p`.
+pub const DEFAULT_PATH: &[u8] = b"/usr/bin:/bin";
+
+pub struct Shell {
+    pub vars: BTreeMap<String, Var>,
+    pub functions: BTreeMap<String, Rc<Command>>,
+    pub aliases: Aliases,
+    /// Utility paths remembered by `hash`.
+    pub hashed: BTreeMap<String, Vec<u8>>,
+    /// PATH value when `hashed` was last updated.
+    pub hashed_path: Option<Vec<u8>>,
+    /// Positional parameters (`$1`, `$2`, ...).
+    pub args: Vec<Vec<u8>>,
+    pub arg0: Vec<u8>,
+    pub opts: Options,
+    /// `$?`
+    pub status: i32,
+    /// The exit status of the last command substitution.
+    pub subst_status: i32,
+    /// `$LINENO`: the line number of the running command.
+    pub line: usize,
+    /// In a trap action, `$?` before it.
+    pub trap_status: Option<i32>,
+    /// `$!`
+    pub last_bg: Option<i32>,
+    /// `$$`
+    pub pid: i32,
+    pub interactive: bool,
+    /// Whether signals are set up for an interactive shell. Unlike
+    /// `interactive`, it stays true while running `eval`, `.`, and traps.
+    pub interactive_signals: bool,
+    /// Trap actions by signal number (0 is EXIT).
+    pub traps: BTreeMap<i32, Vec<u8>>,
+    /// Signals ignored when a non-interactive shell started. They cannot be
+    /// trapped or reset (POSIX 2.15 `trap`).
+    pub ignored_signals: Vec<i32>,
+    /// The traps of the parent shell in a subshell, listed by `trap` until
+    /// the subshell changes a trap (so that `saved=$(trap)` works).
+    pub parent_traps: Option<BTreeMap<i32, Vec<u8>>>,
+    /// File descriptors saved by redirections in effect, oldest first.
+    pub saved_fds: Vec<SavedFd>,
+    /// Jobs in the background or stopped, sorted by number.
+    pub jobs: Vec<Job>,
+    /// In a subshell, whether `jobs` is still of the parent shell.
+    pub jobs_inherited: bool,
+    /// The last `Job::order` used.
+    pub last_job_order: usize,
+    /// The user has just been warned about stopped jobs on exit.
+    pub exit_warned: bool,
+    /// The statuses of finished jobs removed from `jobs`, by process ID,
+    /// until `wait` asks for them.
+    pub finished_jobs: BTreeMap<i32, i32>,
+    /// Variables saved by `local` (and by assignments before a function
+    /// call), restored when the function returns.
+    pub scopes: Vec<Vec<(String, Option<Var>)>>,
+    pub loop_depth: usize,
+    pub func_depth: usize,
+    pub dot_depth: usize,
+    /// While positive, `set -e` is ignored (e.g. in `if` conditions).
+    pub errexit_suppressed: usize,
+    /// The last pipeline ran with `set -e` ignored (e.g. `false` in
+    /// `false && true`). A compound command failing because of it doesn't
+    /// exit the shell.
+    pub errexit_ignored: bool,
+    /// Set in a child process when the next simple command is its last
+    /// command, so that it can `exec` without forking again.
+    pub exec_in_place: bool,
+    /// Whether we're in a subshell (a forked child).
+    pub in_subshell: bool,
+    /// The position in the current argument for `getopts`.
+    pub getopts_pos: usize,
+    /// OPTIND as last set by `getopts`, to detect resets by the user.
+    pub getopts_optind: String,
+    /// The path to the nsh executable, to run scripts without `#!`.
+    pub self_exe: Vec<u8>,
+    /// A PATH value used for one `command -p` invocation.
+    pub path_override: Option<Vec<u8>>,
 }
 
 impl Shell {
-    pub fn new(history_path: &Path) -> Shell {
+    pub fn new() -> Shell {
         Shell {
-            shell_pgid: getpid(),
-            script_name: "".to_owned(),
+            vars: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            aliases: Rc::new(BTreeMap::new()),
+            hashed: BTreeMap::new(),
+            hashed_path: None,
+            args: Vec::new(),
+            arg0: b"nsh".to_vec(),
+            opts: Options::default(),
+            status: 0,
+            subst_status: 0,
+            line: 1,
+            trap_status: None,
+            last_bg: None,
+            pid: process::id() as i32,
             interactive: false,
-            shell_termios: None,
-            history: History::new(history_path),
-            path_table: PathTable::new(),
-            last_status: 0,
-            exported: HashSet::new(),
-            aliases: HashMap::new(),
-            global: Frame::new(),
-            frames: Vec::new(),
-            errexit: false,
-            nounset: false,
-            noexec: false,
-            jobs: HashMap::new(),
-            background_jobs: HashSet::new(),
-            states: HashMap::new(),
-            pid_job_mapping: HashMap::new(),
-            cd_stack: Vec::new(),
-            last_fore_job: None,
-            last_back_job: None,
+            interactive_signals: false,
+            traps: BTreeMap::new(),
+            ignored_signals: Vec::new(),
+            parent_traps: None,
+            saved_fds: Vec::new(),
+            jobs: Vec::new(),
+            jobs_inherited: false,
+            last_job_order: 0,
+            exit_warned: false,
+            finished_jobs: BTreeMap::new(),
+            scopes: Vec::new(),
+            loop_depth: 0,
+            func_depth: 0,
+            dot_depth: 0,
+            errexit_suppressed: 0,
+            errexit_ignored: false,
+            exec_in_place: false,
+            in_subshell: false,
+            getopts_pos: 0,
+            getopts_optind: String::new(),
+            self_exe: b"nsh".to_vec(),
+            path_override: None,
         }
     }
 
-    pub fn set_script_name(&mut self, name: &str) {
-        self.script_name = name.to_owned();
+    /// Imports environment variables and sets the default variables.
+    pub fn init_vars(&mut self) {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::ffi::OsStringExt;
+
+        for (name, value) in env::vars_os() {
+            let Ok(name) = str::from_utf8(name.as_bytes()) else {
+                continue;
+            };
+
+            if !crate::word::is_name(name.as_bytes()) {
+                continue;
+            }
+
+            self.vars.insert(
+                name.to_string(),
+                Var {
+                    value: Some(value.into_vec()),
+                    exported: true,
+                    readonly: false,
+                },
+            );
+        }
+
+        // IFS is always reset to the default (POSIX 2.5.3).
+        self.set_var_unchecked("IFS", b" \t\n".to_vec());
+        // PS1 is left unset so that the built-in default prompt is used.
+        self.set_default("PS2", b"> ");
+        self.set_default("PS4", b"+ ");
+        self.set_var_unchecked("OPTIND", b"1".to_vec());
+
+        let ppid = unsafe { libc::getppid() };
+        self.set_var_unchecked("PPID", ppid.to_string().into_bytes());
+
+        // Keep PWD only if it's correct.
+        let mut pwd_ok = false;
+        if let Some(pwd) = self.get_var("PWD") {
+            pwd_ok = crate::builtins::cd::is_same_dir(pwd, b".");
+        }
+
+        if !pwd_ok {
+            if let Ok(cwd) = env::current_dir() {
+                let cwd = cwd.into_os_string().into_vec();
+                self.set_var_unchecked("PWD", cwd);
+                self.export_var("PWD");
+            }
+        }
+
+        if let Ok(exe) = env::current_exe() {
+            self.self_exe = exe.into_os_string().into_vec();
+        }
     }
 
-    pub fn set_interactive(&mut self, interactive: bool) {
-        self.interactive = interactive;
-        self.shell_termios = if interactive {
-            Some(tcgetattr(0 /* stdin */).expect("failed to tcgetattr"))
-        } else {
-            None
+    /// Returns the alias table for modification.
+    ///
+    /// The lexer holds a reference to the table while the current command
+    /// runs, so this copies the table instead of changing the lexer's
+    /// (copy-on-write). The change takes effect from the next command, as
+    /// POSIX requires.
+    pub fn aliases_mut(&mut self) -> &mut BTreeMap<String, Vec<u8>> {
+        Rc::make_mut(&mut self.aliases)
+    }
+
+    fn set_default(&mut self, name: &str, value: &[u8]) {
+        if self.get_var(name).is_none() {
+            self.set_var_unchecked(name, value.to_vec());
+        }
+    }
+
+    pub fn get_var(&self, name: &str) -> Option<&[u8]> {
+        let var = self.vars.get(name)?;
+        match &var.value {
+            Some(value) => Some(value),
+            None => None,
+        }
+    }
+
+    pub fn get_var_string(&self, name: &str) -> Option<String> {
+        let value = self.get_var(name)?;
+        let text = str::from_utf8(value).ok()?;
+        Some(text.to_string())
+    }
+
+    /// Sets a variable. Fails if it's read-only.
+    pub fn set_var(&mut self, name: &str, value: Vec<u8>) -> Result<(), VarError> {
+        if let Some(var) = self.vars.get(name)
+            && var.readonly
+        {
+            return Err(VarError::ReadOnly(name.to_string()));
+        }
+
+        self.set_var_unchecked(name, value);
+        Ok(())
+    }
+
+    fn set_var_unchecked(&mut self, name: &str, value: Vec<u8>) {
+        let allexport = self.opts.allexport;
+        let var = self.var_mut(name);
+        var.value = Some(value);
+        if allexport {
+            var.exported = true;
+        }
+    }
+
+    pub fn unset_var(&mut self, name: &str) -> Result<(), VarError> {
+        if let Some(var) = self.vars.get(name)
+            && var.readonly
+        {
+            return Err(VarError::ReadOnly(name.to_string()));
+        }
+
+        self.vars.remove(name);
+        Ok(())
+    }
+
+    pub fn export_var(&mut self, name: &str) {
+        self.var_mut(name).exported = true;
+    }
+
+    pub fn set_readonly(&mut self, name: &str) {
+        self.var_mut(name).readonly = true;
+    }
+
+    /// Returns the variable, creating an unset one if it doesn't exist.
+    fn var_mut(&mut self, name: &str) -> &mut Var {
+        self.vars.entry(name.to_string()).or_default()
+    }
+
+    /// Makes a variable local to the current function (`local`).
+    pub fn make_local(&mut self, name: &str) -> bool {
+        let saved = self.vars.get(name).cloned();
+        let Some(scope) = self.scopes.last_mut() else {
+            return false;
         };
+
+        // Only the first `local` in a function saves the outer value.
+        for (saved_name, _) in scope.iter() {
+            if saved_name == name {
+                return true;
+            }
+        }
+
+        scope.push((name.to_string(), saved));
+        true
     }
 
-    pub fn last_status(&self) -> i32 {
-        self.last_status
-    }
-
-    pub fn set_last_status(&mut self, status: i32) {
-        self.last_status = status;
-    }
-
-    pub fn last_back_job(&self) -> &Option<Rc<Job>> {
-        &self.last_back_job
-    }
-
-    pub fn set_last_back_job(&mut self, job: Rc<Job>) {
-        self.last_back_job = Some(job);
-    }
-
-    #[inline]
-    pub fn interactive(&self) -> bool {
-        self.interactive
-    }
-
-    #[inline]
-    pub fn ifs(&self) -> String {
-        self.get_str("IFS").unwrap_or_else(|| "\n\t ".to_owned())
-    }
-
-    #[inline]
-    pub fn enter_frame(&mut self) {
-        self.frames.push(Frame::new());
-    }
-
-    #[inline]
-    pub fn leave_frame(&mut self) {
-        self.frames.pop();
-    }
-
-    #[inline]
-    pub fn in_global_frame(&self) -> bool {
-        self.frames.is_empty()
-    }
-
-    #[inline]
-    pub fn current_frame(&self) -> &Frame {
-        self.frames.last().unwrap_or(&self.global)
-    }
-
-    #[inline]
-    pub fn current_frame_mut(&mut self) -> &mut Frame {
-        self.frames.last_mut().unwrap_or(&mut self.global)
-    }
-
-    #[inline]
-    pub fn assign(&mut self, key: &str, value: Value) {
-        let defined_as_local = self.current_frame().get(key).is_some();
-        self.set(key, value, defined_as_local);
-    }
-
-    pub fn define(&mut self, key: &str, is_local: bool) {
-        let frame = if is_local {
-            self.current_frame_mut()
-        } else {
-            &mut self.global
+    /// Restores variables saved in the innermost scope.
+    pub fn pop_scope(&mut self) {
+        let Some(scope) = self.scopes.pop() else {
+            return;
         };
 
-        frame.define(key);
+        self.restore_vars(scope);
     }
 
-    pub fn set(&mut self, key: &str, value: Value, is_local: bool) {
-        let frame = if is_local {
-            self.current_frame_mut()
-        } else {
-            &mut self.global
-        };
-
-        frame.set(key, value.clone());
-
-        if !is_local && key == "PATH" {
-            // $PATH is being updated. Reload directories.
-            if let Value::String(ref path) = value {
-                self.path_table.scan(path);
+    /// Puts back saved variables, newest first.
+    pub fn restore_vars(&mut self, saved: Vec<(String, Option<Var>)>) {
+        for (name, var) in saved.into_iter().rev() {
+            match var {
+                Some(var) => {
+                    self.vars.insert(name, var);
+                }
+                None => {
+                    self.vars.remove(&name);
+                }
             }
         }
     }
 
-    pub fn remove(&mut self, key: &str) -> Option<Rc<Variable>> {
-        if let Some(var) = self.current_frame_mut().remove(key) {
-            return Some(var);
-        }
-
-        if let Some(var) = self.global.remove(key) {
-            return Some(var);
-        }
-
-        None
-    }
-
-    pub fn get(&self, key: &str) -> Option<Rc<Variable>> {
-        if let Some(var) = self.current_frame().get(key) {
-            Some(var)
-        } else {
-            self.global.get(key)
-        }
-    }
-
-    #[inline]
-    pub fn get_str(&self, key: &str) -> Option<String> {
-        match self.get(key) {
-            Some(var) => match var.value() {
-                Some(Value::String(ref s)) => Some(s.clone()),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    pub fn export(&mut self, name: &str) {
-        self.exported.insert(name.to_string());
-    }
-
-    pub fn exported_names(&self) -> std::collections::hash_set::Iter<String> {
-        self.exported.iter()
-    }
-
-    pub fn aliases(&self) -> std::collections::hash_map::Iter<String, String> {
-        self.aliases.iter()
-    }
-
-    pub fn add_alias(&mut self, name: &str, body: String) {
-        self.aliases.insert(name.to_string(), body);
-    }
-
-    pub fn lookup_alias(&self, alias: &str) -> Option<String> {
-        self.aliases.get(&alias.to_string()).cloned()
-    }
-
-    pub fn pushd(&mut self, path: String) {
-        self.cd_stack.push(path);
-    }
-
-    pub fn popd(&mut self) -> Option<String> {
-        self.cd_stack.pop()
-    }
-
-    pub fn get_var_as_i32(&self, name: &str) -> Option<i32> {
-        self.get(name).and_then(|var| match var.value() {
-            Some(Value::String(s)) => s.parse().ok(),
-            _ => None,
-        })
-    }
-
-    pub fn path_table(&self) -> &PathTable {
-        &self.path_table
-    }
-
-    pub fn path_table_mut(&mut self) -> &mut PathTable {
-        &mut self.path_table
-    }
-
-    pub fn history(&self) -> &History {
-        &self.history
-    }
-
-    pub fn history_mut(&mut self) -> &mut History {
-        &mut self.history
-    }
-
-    pub fn jobs(&self) -> &HashMap<JobId, Rc<Job>> {
-        &self.jobs
-    }
-
-    pub fn jobs_mut(&mut self) -> &mut HashMap<JobId, Rc<Job>> {
-        &mut self.jobs
-    }
-
-    #[allow(clippy::mutable_key_type)]
-    pub fn background_jobs_mut(&mut self) -> &mut HashSet<Rc<Job>> {
-        &mut self.background_jobs
-    }
-
-    /// Updates the process state.
-    pub fn set_process_state(&mut self, pid: Pid, state: ProcessState) {
-        self.states.insert(pid, state);
-    }
-
-    /// Returns the process state.
-    pub fn get_process_state(&self, pid: Pid) -> Option<&ProcessState> {
-        self.states.get(&pid)
-    }
-
-    pub fn get_job_by_pid(&self, pid: Pid) -> Option<&Rc<Job>> {
-        self.pid_job_mapping.get(&pid)
-    }
-
-    fn alloc_job_id(&mut self) -> JobId {
-        let mut id = 1;
-        while self.jobs.contains_key(&JobId::new(id)) {
-            id += 1;
-        }
-
-        JobId::new(id)
-    }
-
-    pub fn create_job(&mut self, name: String, pgid: Pid, childs: Vec<Pid>) -> Rc<Job> {
-        let id = self.alloc_job_id();
-        let job = Rc::new(Job::new(id, pgid, name, childs.clone()));
-        for child in childs {
-            self.set_process_state(child, ProcessState::Running);
-            self.pid_job_mapping.insert(child, job.clone());
-        }
-
-        self.jobs_mut().insert(id, job.clone());
-        job
-    }
-
-    #[inline]
-    pub fn last_fore_job(&self) -> Option<Rc<Job>> {
-        self.last_fore_job.as_ref().cloned()
-    }
-
-    pub fn find_job_by_id(&self, id: JobId) -> Option<Rc<Job>> {
-        self.jobs.get(&id).cloned()
-    }
-
-    /// Parses and runs a shell script file.
-    pub fn run_file(&mut self, script_file: PathBuf) -> std::io::Result<ExitStatus> {
-        let mut f = File::open(script_file)?;
-        let mut script = String::new();
-        f.read_to_string(&mut script)?;
-        Ok(self.run_str(script.as_str()))
-    }
-
-    /// Parses and runs a script. Stdin/stdout/stderr are 0, 1, 2, respectively.
-    pub fn run_str(&mut self, script: &str) -> ExitStatus {
-        // Inherit shell's stdin/stdout/stderr.
-        let stdin = 0;
-        let stdout = 1;
-        let stderr = 2;
-        self.run_str_with_stdio(script, stdin, stdout, stderr)
-    }
-
-    /// Parses and runs a script in the given context.
-    pub fn run_str_with_stdio(
-        &mut self,
-        script: &str,
-        stdin: RawFd,
-        stdout: RawFd,
-        stderr: RawFd,
-    ) -> ExitStatus {
-        match parser::parse(script) {
-            Ok(ast) => eval(self, &ast, stdin, stdout, stderr),
-            Err(parser::ParseError::Empty) => {
-                // Just ignore.
-                ExitStatus::ExitedWith(0)
+    /// Returns the environment for a new process.
+    pub fn env(&self) -> Vec<CString> {
+        let mut env = Vec::new();
+        for (name, var) in &self.vars {
+            if !var.exported {
+                continue;
             }
-            Err(parser::ParseError::Fatal(err)) => {
-                print_err!("parse error: {}", err);
-                ExitStatus::ExitedWith(-1)
+
+            let Some(value) = &var.value else {
+                continue;
+            };
+
+            let mut entry = name.as_bytes().to_vec();
+            entry.push(b'=');
+            entry.extend_from_slice(value);
+            if let Ok(entry) = CString::new(entry) {
+                env.push(entry);
             }
+        }
+
+        env
+    }
+
+    /// Returns the value of a parameter: a variable, a positional parameter,
+    /// or a special parameter.
+    pub fn get_param(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        let value: Cow<'_, [u8]> = match name {
+            "?" => Cow::Owned(self.status.to_string().into_bytes()),
+            "$" => Cow::Owned(self.pid.to_string().into_bytes()),
+            "#" => Cow::Owned(self.args.len().to_string().into_bytes()),
+            "-" => Cow::Owned(self.flags().into_bytes()),
+            "!" => Cow::Owned(self.last_bg?.to_string().into_bytes()),
+            "0" => Cow::Borrowed(self.arg0.as_slice()),
+            "LINENO" => Cow::Owned(self.line.to_string().into_bytes()),
+            "@" | "*" => {
+                if self.args.is_empty() {
+                    return None;
+                }
+
+                Cow::Owned(self.args.join(&b' '))
+            }
+            _ if name.as_bytes()[0].is_ascii_digit() => {
+                let Ok(index) = name.parse::<usize>() else {
+                    return None;
+                };
+
+                if index == 0 {
+                    return Some(Cow::Borrowed(self.arg0.as_slice()));
+                }
+
+                Cow::Borrowed(self.args.get(index - 1)?.as_slice())
+            }
+            _ => Cow::Borrowed(self.get_var(name)?),
+        };
+
+        Some(value)
+    }
+
+    /// `$-`
+    pub fn flags(&self) -> String {
+        let mut flags = String::new();
+        let pairs = [
+            (self.opts.allexport, 'a'),
+            (self.opts.notify, 'b'),
+            (self.opts.noclobber, 'C'),
+            (self.opts.errexit, 'e'),
+            (self.opts.noglob, 'f'),
+            (self.opts.hashall, 'h'),
+            (self.interactive, 'i'),
+            (self.opts.monitor, 'm'),
+            (self.opts.noexec, 'n'),
+            (self.opts.nounset, 'u'),
+            (self.opts.verbose, 'v'),
+            (self.opts.xtrace, 'x'),
+        ];
+
+        for (enabled, flag) in pairs {
+            if enabled {
+                flags.push(flag);
+            }
+        }
+
+        flags
+    }
+
+    pub fn ifs(&self) -> &[u8] {
+        match self.get_var("IFS") {
+            Some(ifs) => ifs,
+            None => b" \t\n",
         }
     }
 }

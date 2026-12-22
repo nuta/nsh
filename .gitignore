@@ -1,4 +1,2 @@
-**/*.rs.bk
 /target
-/test/files
-/book
+/tests/node_modules

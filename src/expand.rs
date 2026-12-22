@@ -1,345 +1,909 @@
-use crate::eval::*;
-use crate::parser::{ExpansionOp, ProcSubstType, Span, Word};
-use crate::pattern::{LiteralOrGlob, PatternWord};
+//! Word expansions (POSIX 2.6).
+//!
+//! A word is expanded into fields. Each byte remembers where it came from
+//! so that later steps know what to do with it:
+//!
+//! - field splitting only splits on bytes produced by unquoted expansions,
+//! - pathname expansion ignores quoted pattern characters,
+//! - quote removal is just taking the bytes.
+use std::fmt;
+use std::mem;
+use std::str;
+
+use nix::unistd::User;
+use nix::unistd::getuid;
+
+use crate::arith;
+use crate::glob;
+use crate::io;
+use crate::pattern;
 use crate::shell::Shell;
-use crate::variable::Value;
-use failure::Error;
-use std::fs::File;
-use std::io::prelude::*;
-use std::os::unix::io::FromRawFd;
+use crate::shell::Unwind;
+use crate::word::Param;
+use crate::word::ParamOp;
+use crate::word::Word;
+use crate::word::WordPart;
+use crate::word::is_name;
 
-type Result<I> = std::result::Result<I, Error>;
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    /// Unquoted text written in the source.
+    Literal,
+    /// The result of an unquoted expansion.
+    Expanded,
+    /// Quoted text, or the result of a quoted expansion.
+    Quoted,
+}
 
-/// TODO: Aliases should be expanded in the parser in order to support
-/// compound lists, e.g. alias cowsay-or-echo="cowsay hi || echo hi".
-///
-/// That said, I believe this feature is not widely-used feature.
-pub fn expand_alias(shell: &Shell, argv: &[Word]) -> Vec<Word> {
-    argv
-        // Get the first word.
-        .get(0)
-        // Get the first span in the first word.
-        .and_then(|word| word.spans().get(0))
-        // Make sure that the span is a literal (not parameters, etc.).
-        .and_then(|span| match span {
-            Span::Literal(lit) => Some(lit),
+#[derive(Debug, Default)]
+struct Field {
+    bytes: Vec<u8>,
+    kinds: Vec<Kind>,
+    /// Contains quotes, so it's kept even if empty (e.g. `""`).
+    quoted: bool,
+}
+
+impl Field {
+    /// Returns true if the byte is an IFS character produced by an expansion.
+    fn is_delim(&self, ifs: &[u8], i: usize) -> bool {
+        delim_len(self, ifs, i) > 0
+    }
+
+    /// Returns true if field splitting would split this field.
+    fn has_delim(&self, ifs: &[u8]) -> bool {
+        for i in 0..self.bytes.len() {
+            if self.is_delim(ifs, i) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Returns true if the byte is an IFS whitespace produced by an expansion.
+    fn is_ws_delim(&self, ifs: &[u8], i: usize) -> bool {
+        self.is_delim(ifs, i) && is_ifs_whitespace(self.bytes[i])
+    }
+
+    /// Builds a pattern where quoted characters are escaped by backslashes.
+    fn to_pattern(&self) -> Vec<u8> {
+        let mut pattern = Vec::new();
+        for (i, c) in self.bytes.iter().enumerate() {
+            // `:`, `.`, and `=` delimit classes like `[:alpha:]` in brackets.
+            let special = matches!(
+                c,
+                b'*' | b'?' | b'[' | b']' | b'\\' | b'!' | b'^' | b'-' | b':' | b'.' | b'='
+            );
+            if self.kinds[i] == Kind::Quoted && special {
+                pattern.push(b'\\');
+            }
+
+            pattern.push(*c);
+        }
+
+        pattern
+    }
+}
+
+/// Expands words into fields (command arguments, `for` words, ...).
+pub fn expand_words(shell: &mut Shell, words: &[Word]) -> Result<Vec<Vec<u8>>, Unwind> {
+    let mut result = Vec::new();
+    for word in words {
+        let fields = expand_word_fields(shell, word)?;
+        result.extend(fields);
+    }
+
+    Ok(result)
+}
+
+/// Expands the words of a simple command. Arguments that look like variable
+/// assignments to a declaration utility (`export x=~`) are expanded in
+/// assignment context (POSIX 2.9.1.1).
+pub fn expand_command_words(shell: &mut Shell, words: &[Word]) -> Result<Vec<Vec<u8>>, Unwind> {
+    let declaration_index = declaration_utility_index(words);
+    let mut result = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        let assignment_context = match declaration_index {
+            Some(index) if i > index => word.assignment(),
             _ => None,
-        })
-        // The very first span is literal. Search the registered aliases.
-        .and_then(|lit| shell.lookup_alias(lit.as_str()))
-        .map(|alias_str| {
-            // Found the alias. Split the alias string by whitespace into words.
-            let mut alias_words: Vec<Word> = alias_str
-                .trim()
-                .split(' ')
-                .map(|w| {
-                    let span = Span::Literal(w.to_owned());
-                    Word(vec![span])
-                })
-                .collect();
-
-            // Append argv except the first word (alias name).
-            for arg in argv.iter().skip(1) {
-                alias_words.push(arg.clone());
-            }
-
-            alias_words
-        })
-        // Failed to expand alias. Return argv as it is.
-        .unwrap_or_else(|| argv.to_owned())
-}
-
-/// Expands a parameter (`$foo` in e.g. `echo $foo`). It returns `Vec` since
-/// `op` can be array expansion. `None` value represents *null*.
-pub fn expand_param(
-    shell: &mut Shell,
-    name: &str,
-    op: &ExpansionOp,
-) -> Result<Vec<Option<String>>> {
-    match name {
-        "?" => {
-            return Ok(vec![Some(shell.last_status().to_string())]);
-        }
-        "!" => {
-            let pgid = match shell.last_back_job() {
-                Some(job) => job.pgid.to_string(),
-                None => 0.to_string(),
-            };
-
-            return Ok(vec![Some(pgid)]);
-        }
-        "0" => {
-            return Ok(vec![Some(shell.script_name.clone())]);
-        }
-        "$" => {
-            return Ok(vec![Some(shell.shell_pgid.to_string())]);
-        }
-        "#" => {
-            return Ok(vec![Some(shell.current_frame().num_args().to_string())]);
-        }
-        "*" => {
-            let args = shell.current_frame().get_string_args();
-            let expanded = args.join(" ");
-            return Ok(vec![Some(expanded)]);
-        }
-        "@" => {
-            let args = shell.current_frame().get_string_args();
-            return Ok(args.iter().map(|a| Some(a.to_owned())).collect());
-        }
-        _ => {
-            if let Some(var) = shell.get(name) {
-                // $<name> is defined.
-                let value = var.value();
-                match (op, value) {
-                    (ExpansionOp::Length, Some(_)) => {
-                        return Ok(vec![Some(var.as_str().len().to_string())]);
-                    }
-                    (ExpansionOp::Length, None) => {
-                        return Ok(vec![Some(0.to_string())]);
-                    }
-                    (ExpansionOp::GetNullableOrDefaultAndAssign(_), None) => {
-                        return Ok(vec![None]);
-                    }
-                    (ExpansionOp::GetNullableOrDefault(_), None) => {
-                        return Ok(vec![None]);
-                    }
-                    (
-                        ExpansionOp::Subst {
-                            pattern,
-                            replacement,
-                            replace_all,
-                        },
-                        Some(_),
-                    ) => {
-                        let content = var.as_str().to_string();
-                        let replaced =
-                            replace_pattern(shell, pattern, &content, replacement, *replace_all)?;
-                        return Ok(vec![Some(replaced)]);
-                    }
-                    (_, _) => {
-                        return Ok(vec![Some(var.as_str().to_string())]);
-                    }
-                };
-            }
-        }
-    }
-
-    // The variable is not defined or is nulll
-    // http://pubs.opengroup.org/onlinepubs/009695399/utilities/xcu_chap02.html#tag_02_06_02
-    match op {
-        ExpansionOp::Length => {
-            if shell.nounset {
-                print_err!("undefined variable `{}'", name);
-                std::process::exit(1);
-            }
-
-            Ok(vec![Some("0".to_owned())])
-        }
-        ExpansionOp::GetOrEmpty => {
-            if shell.nounset {
-                print_err!("undefined variable `{}'", name);
-                std::process::exit(1);
-            }
-
-            Ok(vec![Some("".to_owned())])
-        }
-        ExpansionOp::GetOrDefault(word) | ExpansionOp::GetNullableOrDefault(word) => {
-            expand_word_into_string(shell, word).map(|s| vec![Some(s)])
-        }
-        ExpansionOp::GetOrDefaultAndAssign(word)
-        | ExpansionOp::GetNullableOrDefaultAndAssign(word) => {
-            let content = expand_word_into_string(shell, word)?;
-            shell.set(name, Value::String(content.clone()), false);
-            Ok(vec![Some(content)])
-        }
-        ExpansionOp::Subst { .. } => Ok(vec![Some("".to_owned())]),
-    }
-}
-
-/// Expands a word int a `Vec`.
-pub fn expand_word_into_vec(shell: &mut Shell, word: &Word, ifs: &str) -> Result<Vec<PatternWord>> {
-    let mut words = Vec::new();
-    let mut current_word = Vec::new();
-    for span in word.spans() {
-        let (frags, expand) = match span {
-            Span::LiteralChars(..) => {
-                // Internally used by the parser.
-                unreachable!()
-            }
-            Span::Literal(s) => (vec![LiteralOrGlob::Literal(s.clone())], false),
-            Span::Parameter { name, op, quoted } => {
-                let mut frags = Vec::new();
-                for value in expand_param(shell, name, op)? {
-                    let frag = value.unwrap_or_else(|| "".to_owned());
-                    frags.push(LiteralOrGlob::Literal(frag));
-                }
-                (frags, !quoted)
-            }
-            Span::ArrayParameter {
-                name,
-                index,
-                quoted,
-            } => {
-                let index = evaluate_expr(shell, index);
-                if index < 0 {
-                    warn!(
-                        "the index must be larger than or equals 0: var={}, index={}",
-                        name, index
-                    );
-                    (vec![], !quoted)
-                } else {
-                    let frag = shell
-                        .get(name)
-                        .map(|v| v.value_at(index as usize).to_string())
-                        .unwrap_or_else(|| "".to_owned());
-                    (vec![LiteralOrGlob::Literal(frag)], !quoted)
-                }
-            }
-            Span::ArithExpr { expr } => {
-                let result = evaluate_expr(shell, expr).to_string();
-                (vec![LiteralOrGlob::Literal(result)], false)
-            }
-            Span::Tilde(user) => {
-                if user.is_some() {
-                    print_err!("warning: ~user is not yet supported");
-                }
-
-                let dir = dirs::home_dir().unwrap().to_str().unwrap().to_owned();
-                (vec![LiteralOrGlob::Literal(dir)], false)
-            }
-            Span::Command { body, quoted } => {
-                let (_, stdout) = eval_in_subshell(shell, body)?;
-
-                let mut raw_stdout = Vec::new();
-                unsafe { File::from_raw_fd(stdout).read_to_end(&mut raw_stdout).ok() };
-
-                let output = std::str::from_utf8(&raw_stdout)
-                    .map_err(|err| {
-                        // TODO: support binary output
-                        print_err!("binary in variable/expansion is not supported");
-                        err
-                    })?
-                    .trim_end_matches('\n')
-                    .to_owned();
-
-                (vec![LiteralOrGlob::Literal(output)], !quoted)
-            }
-            Span::ProcSubst { body, subst_type } => {
-                let (_, stdout) = eval_in_subshell(shell, body)?;
-                match subst_type {
-                    // <()
-                    ProcSubstType::StdoutToFile => {
-                        let file_name = format!("/dev/fd/{}", stdout);
-                        (vec![LiteralOrGlob::Literal(file_name)], false)
-                    }
-                    // >()
-                    ProcSubstType::FileToStdin => {
-                        // TODO:
-                        unimplemented!();
-                    }
-                }
-            }
-            Span::AnyChar { quoted } if !*quoted => (vec![LiteralOrGlob::AnyChar], false),
-            Span::AnyString { quoted } if !*quoted => (vec![LiteralOrGlob::AnyString], false),
-            Span::AnyChar { .. } => (vec![LiteralOrGlob::Literal("?".into())], false),
-            Span::AnyString { .. } => (vec![LiteralOrGlob::Literal("*".into())], false),
         };
 
-        // Expand `a${foo}b` into words: `a1` `2` `3b`, where `$foo="1 2 3"`.
-        let frags_len = frags.len();
-        for frag in frags {
-            match frag {
-                LiteralOrGlob::Literal(ref lit) if expand => {
-                    if !current_word.is_empty() {
-                        words.push(PatternWord::new(current_word));
-                        current_word = Vec::new();
-                    }
+        if let Some((name, value_word)) = assignment_context {
+            let value = expand_assignment(shell, &value_word)?;
+            let mut arg = name.into_bytes();
+            arg.push(b'=');
+            arg.extend_from_slice(&value);
+            result.push(arg);
+            continue;
+        }
 
-                    for word in lit.split(|c| ifs.contains(c)) {
-                        words.push(PatternWord::new(vec![LiteralOrGlob::Literal(word.into())]));
-                    }
-                }
-                frag => {
-                    current_word.push(frag);
-                }
+        let fields = expand_word_fields(shell, word)?;
+        result.extend(fields);
+    }
+
+    Ok(result)
+}
+
+/// Returns the index of the word that is a declaration utility, including
+/// through `command`.
+fn declaration_utility_index(words: &[Word]) -> Option<usize> {
+    let mut index = 0;
+    loop {
+        let word = words.get(index)?;
+        let name = word.literal()?;
+        if matches!(name, b"export" | b"readonly" | b"local") {
+            return Some(index);
+        }
+
+        if name != b"command" {
+            return None;
+        }
+
+        // Skip the options of `command` to find the wrapped command name.
+        index += 1;
+        loop {
+            let word = words.get(index)?;
+            let literal = word.literal()?;
+            if literal == b"--" {
+                index += 1;
+                break;
             }
 
-            if frags_len > 1 && !current_word.is_empty() {
-                words.push(PatternWord::new(current_word));
-                current_word = Vec::new();
+            if literal.len() > 1 && literal[0] == b'-' {
+                // `-v` and `-V` do not run the wrapped command.
+                for c in &literal[1..] {
+                    if *c == b'v' || *c == b'V' {
+                        return None;
+                    }
+                }
+
+                index += 1;
+                continue;
             }
+
+            break;
+        }
+    }
+}
+
+fn expand_word_fields(shell: &mut Shell, word: &Word) -> Result<Vec<Vec<u8>>, Unwind> {
+    let mut result = Vec::new();
+    let fields = expand_fields(shell, word)?;
+    let ifs = shell.ifs();
+    for field in split_fields(fields, ifs) {
+        glob_field(shell, field, &mut result);
+    }
+
+    Ok(result)
+}
+
+/// Expands a word into a single string without field splitting and
+/// pathname expansion (assignments, redirection targets, `case` words).
+pub fn expand_word(shell: &mut Shell, word: &Word) -> Result<Vec<u8>, Unwind> {
+    let mut expander = Expander::new(shell);
+    expander.no_split = true;
+    expander.expand_word_parts(&word.parts, false, Kind::Literal, false)?;
+    Ok(join_fields(expander.fields))
+}
+
+/// Expands a word in a quoted context (here-document bodies).
+pub fn expand_quoted(shell: &mut Shell, word: &Word) -> Result<Vec<u8>, Unwind> {
+    let mut expander = Expander::new(shell);
+    expander.expand_parts(&word.parts, true, Kind::Quoted)?;
+    Ok(join_fields(expander.fields))
+}
+
+/// Expands a word into a pattern where quoted characters are escaped.
+pub fn expand_pattern(shell: &mut Shell, word: &Word) -> Result<Vec<u8>, Unwind> {
+    // A tilde prefix is expanded too (e.g. `case $dir in ~/*)`).
+    let mut expander = Expander::new(shell);
+    expander.expand_word_parts(&word.parts, false, Kind::Literal, false)?;
+
+    let mut pattern = Vec::new();
+    for field in &expander.fields {
+        pattern.extend_from_slice(&field.to_pattern());
+    }
+
+    Ok(pattern)
+}
+
+fn expand_fields(shell: &mut Shell, word: &Word) -> Result<Vec<Field>, Unwind> {
+    let mut expander = Expander::new(shell);
+    expander.expand_word_parts(&word.parts, false, Kind::Literal, false)?;
+    Ok(expander.fields)
+}
+
+/// Expands the value of an assignment: like `expand_word`, but a tilde
+/// after `:` is also expanded (e.g. `PATH=~/bin:~/sbin`).
+pub fn expand_assignment(shell: &mut Shell, word: &Word) -> Result<Vec<u8>, Unwind> {
+    let mut expander = Expander::new(shell);
+    expander.no_split = true;
+    expander.expand_word_parts(&word.parts, false, Kind::Literal, true)?;
+    Ok(join_fields(expander.fields))
+}
+
+/// Expands the tilde prefix (`~` or `~user`) at the beginning of `text`.
+/// Returns the home directory and the length of the prefix.
+fn expand_tilde(
+    shell: &Shell,
+    text: &[u8],
+    assignment: bool,
+    more_parts: bool,
+) -> Option<(Vec<u8>, usize)> {
+    // The prefix ends at `/` (or `:` in assignments).
+    let mut end = text.len();
+    for (i, c) in text.iter().enumerate() {
+        if *c == b'/' || (assignment && *c == b':') {
+            end = i;
+            break;
         }
     }
 
-    if !current_word.is_empty() {
-        words.push(PatternWord::new(current_word));
+    // The prefix must not contain quoted characters (e.g. `~"user"`).
+    if end == text.len() && more_parts {
+        return None;
     }
 
-    trace!("expand_word: word={:?}, to={:?}", word, words);
-    if words.is_empty() {
-        Ok(vec![PatternWord::new(vec![LiteralOrGlob::Literal(
-            "".into(),
-        )])])
+    let user = &text[1..end];
+    let home = if user.is_empty() {
+        match shell.get_var("HOME") {
+            Some(home) => home.to_vec(),
+            None => home_of_user(None)?,
+        }
     } else {
-        Ok(words)
+        home_of_user(Some(user))?
+    };
+
+    Some((home, end))
+}
+
+fn home_of_user(name: Option<&[u8]>) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let user = match name {
+        Some(name) => {
+            let name = str::from_utf8(name).ok()?;
+            User::from_name(name).ok()??
+        }
+        None => User::from_uid(getuid()).ok()??,
+    };
+
+    Some(user.dir.into_os_string().into_vec())
+}
+
+struct Expander<'a> {
+    shell: &'a mut Shell,
+    fields: Vec<Field>,
+    /// Field splitting is not performed (e.g. assignments): `$*` joins the
+    /// arguments with the first character of IFS like `"$*"`.
+    no_split: bool,
+}
+
+impl<'a> Expander<'a> {
+    fn new(shell: &'a mut Shell) -> Expander<'a> {
+        Expander {
+            shell,
+            fields: vec![Field::default()],
+            no_split: false,
+        }
     }
-}
 
-/// Expands a word into a string. Words in a command span `"$(echo foo bar)"` are
-/// joined by a whitespace.
-pub fn expand_word_into_string(shell: &mut Shell, word: &Word) -> Result<String> {
-    let ws: Vec<String> = expand_word_into_vec(shell, word, &shell.ifs())?
-        .into_iter()
-        .map(|w| w.into_string())
-        .collect();
+    fn push(&mut self, bytes: &[u8], kind: Kind) {
+        push_bytes(&mut self.fields, bytes, kind);
+    }
 
-    Ok(ws.join(""))
-}
+    fn new_field(&mut self, quoted: bool) {
+        self.fields.push(Field {
+            quoted,
+            ..Field::default()
+        });
+    }
 
-/// Expands words into a `Vec<String>`. A pattern in a word are expanded as a
-/// file path globbing.
-pub fn expand_words(shell: &mut Shell, words: &[Word]) -> Result<Vec<String>> {
-    let mut evaluated = Vec::new();
-    for word in words {
-        let mut ws = Vec::new();
-        for w in expand_word_into_vec(shell, word, &shell.ifs())? {
-            for f in w.expand_glob()? {
-                ws.push(f);
+    fn mark_quoted(&mut self) {
+        self.fields.last_mut().unwrap().quoted = true;
+    }
+
+    /// Expands the parts of a whole word, including tilde prefixes at the
+    /// beginning (and after `:` in assignments) unless `quoted`.
+    fn expand_word_parts(
+        &mut self,
+        parts: &[WordPart],
+        quoted: bool,
+        literal_kind: Kind,
+        assignment: bool,
+    ) -> Result<(), Unwind> {
+        if quoted {
+            return self.expand_parts(parts, true, literal_kind);
+        }
+
+        for (i, part) in parts.iter().enumerate() {
+            let WordPart::Literal(text) = part else {
+                self.expand_part(part, false, literal_kind)?;
+                continue;
+            };
+
+            self.push_tilde_literal(text, i == 0, assignment, i + 1 < parts.len(), literal_kind);
+        }
+
+        Ok(())
+    }
+
+    /// Pushes unquoted literal text, expanding tilde prefixes in it.
+    fn push_tilde_literal(
+        &mut self,
+        text: &[u8],
+        at_start: bool,
+        assignment: bool,
+        more_parts: bool,
+        kind: Kind,
+    ) {
+        let mut start = 0;
+        let mut i = 0;
+        while i < text.len() {
+            // A tilde prefix starts the word or follows `:` in assignments.
+            let at_prefix = if i == 0 {
+                at_start
+            } else {
+                assignment && text[i - 1] == b':'
+            };
+
+            if at_prefix
+                && text[i] == b'~'
+                && let Some((home, len)) =
+                    expand_tilde(self.shell, &text[i..], assignment, more_parts)
+            {
+                self.push(&text[start..i], kind);
+                self.push(&home, Kind::Quoted);
+                i += len;
+                start = i;
+                continue;
+            }
+
+            i += 1;
+        }
+
+        self.push(&text[start..], kind);
+    }
+
+    /// Expands parts. `quoted` is set inside double quotes. `literal_kind`
+    /// is the kind of unquoted literal text: in `${x:-a b}`, the `a b` is
+    /// subject to field splitting.
+    fn expand_parts(
+        &mut self,
+        parts: &[WordPart],
+        quoted: bool,
+        literal_kind: Kind,
+    ) -> Result<(), Unwind> {
+        for part in parts {
+            self.expand_part(part, quoted, literal_kind)?;
+        }
+
+        Ok(())
+    }
+
+    fn expand_part(
+        &mut self,
+        part: &WordPart,
+        quoted: bool,
+        literal_kind: Kind,
+    ) -> Result<(), Unwind> {
+        let kind = if quoted { Kind::Quoted } else { Kind::Expanded };
+        match part {
+            WordPart::Literal(text) => {
+                let kind = if quoted { Kind::Quoted } else { literal_kind };
+                self.push(text, kind);
+            }
+            WordPart::Quoted(text) => {
+                self.mark_quoted();
+                self.push(text, Kind::Quoted);
+            }
+            WordPart::DoubleQuoted(inner) => {
+                // `"$@"` with no arguments expands to no fields at all.
+                if !(is_lone_at(inner) && self.shell.args.is_empty()) {
+                    self.mark_quoted();
+                }
+
+                self.expand_parts(inner, true, Kind::Quoted)?;
+            }
+            WordPart::Param(param) => self.expand_param(param, quoted)?,
+            WordPart::CommandSubst(list) => {
+                let output = self.shell.command_subst(list)?;
+                self.push(&output, kind);
+            }
+            WordPart::Arith(expr) => {
+                let mut expander = Expander::new(self.shell);
+                expander.expand_parts(&expr.parts, true, Kind::Quoted)?;
+                let text = join_fields(expander.fields);
+                match arith::eval(self.shell, &text) {
+                    Ok(value) => self.push(value.to_string().as_bytes(), kind),
+                    Err(err) => return Err(expansion_error(self.shell, err)),
+                }
             }
         }
 
-        evaluated.extend(ws);
+        Ok(())
     }
 
-    Ok(evaluated)
-}
+    fn expand_param(&mut self, param: &Param, quoted: bool) -> Result<(), Unwind> {
+        let kind = if quoted { Kind::Quoted } else { Kind::Expanded };
+        let name = param.name.as_str();
+        let is_at = name == "@" || name == "*";
 
-/// Expands and merges all pattern words into a single pattern word.
-pub fn expand_into_single_pattern_word(shell: &mut Shell, pattern: &Word) -> Result<PatternWord> {
-    let mut frags = Vec::new();
-    let ifs = ""; /* all whitespaces are treated as a literal */
-    for word in expand_word_into_vec(shell, pattern, ifs)? {
-        for frag in word.fragments() {
-            frags.push(frag.clone());
+        // `$@` and `$*` expand to multiple fields.
+        if param.op == ParamOp::Plain && is_at {
+            self.expand_at(name == "@", quoted);
+            return Ok(());
+        }
+
+        let value = self.shell.get_param(name);
+        let is_set = match &value {
+            Some(value) => !(param.colon && value.is_empty()),
+            None => false,
+        };
+
+        match param.op {
+            ParamOp::Plain => match value {
+                Some(value) => push_bytes(&mut self.fields, &value, kind),
+                None => self.check_unset(name)?,
+            },
+            ParamOp::Length => {
+                // `${#@}` and `${#*}` are the number of arguments like `$#`.
+                if is_at {
+                    drop(value);
+                    let len = self.shell.args.len().to_string();
+                    push_bytes(&mut self.fields, len.as_bytes(), kind);
+                    return Ok(());
+                }
+
+                match value {
+                    Some(value) => {
+                        let len = char_count(&value).to_string();
+                        push_bytes(&mut self.fields, len.as_bytes(), kind);
+                    }
+                    None => {
+                        self.check_unset(name)?;
+                        push_bytes(&mut self.fields, b"0", kind);
+                    }
+                }
+            }
+            ParamOp::Default => {
+                if is_at {
+                    drop(value);
+                    if is_set {
+                        self.expand_at(name == "@", quoted);
+                    } else {
+                        self.expand_word_parts(&param.word.parts, quoted, Kind::Expanded, false)?;
+                    }
+                } else if is_set {
+                    let value = value.unwrap();
+                    push_bytes(&mut self.fields, &value, kind);
+                } else {
+                    drop(value);
+                    self.expand_word_parts(&param.word.parts, quoted, Kind::Expanded, false)?;
+                }
+            }
+            ParamOp::Alternative => {
+                drop(value);
+                if is_set {
+                    self.expand_word_parts(&param.word.parts, quoted, Kind::Expanded, false)?;
+                }
+            }
+            ParamOp::Assign => {
+                if is_set {
+                    let value = value.unwrap();
+                    push_bytes(&mut self.fields, &value, kind);
+                    return Ok(());
+                }
+
+                drop(value);
+                let new_value = self.expand_text(&param.word)?;
+                if !is_name(name.as_bytes()) {
+                    return Err(expansion_error(
+                        self.shell,
+                        format_args!(
+                            "{}: cannot assign to a positional or special parameter",
+                            name
+                        ),
+                    ));
+                }
+
+                if let Err(err) = self.shell.set_var(name, new_value.clone()) {
+                    return Err(expansion_error(self.shell, err));
+                }
+
+                self.push(&new_value, kind);
+            }
+            ParamOp::Error => {
+                if is_set && is_at {
+                    drop(value);
+                    self.expand_at(name == "@", quoted);
+                    return Ok(());
+                }
+
+                if is_set {
+                    let value = value.unwrap();
+                    push_bytes(&mut self.fields, &value, kind);
+                    return Ok(());
+                }
+
+                drop(value);
+                let mut message = self.expand_text(&param.word)?;
+                if message.is_empty() && param.colon {
+                    message = b"variable is empty or not set".to_vec();
+                } else if message.is_empty() {
+                    message = b"variable is not set".to_vec();
+                }
+
+                return Err(expansion_error(
+                    self.shell,
+                    format_args!("{}: {}", name, io::Utf8Lossy(&message)),
+                ));
+            }
+            ParamOp::RemoveSmallestSuffix
+            | ParamOp::RemoveLargestSuffix
+            | ParamOp::RemoveSmallestPrefix
+            | ParamOp::RemoveLargestPrefix => {
+                let value = match value {
+                    Some(value) => value.into_owned(),
+                    None => {
+                        self.check_unset(name)?;
+                        Vec::new()
+                    }
+                };
+
+                let pattern = expand_pattern(self.shell, &param.word)?;
+
+                // `${@#pattern}` removes the pattern from each argument.
+                if is_at {
+                    let mut args = Vec::new();
+                    for arg in &self.shell.args {
+                        args.push(remove_pattern(param.op, &pattern, arg).to_vec());
+                    }
+
+                    self.expand_list(&args, name == "@", quoted);
+                    return Ok(());
+                }
+
+                let result = remove_pattern(param.op, &pattern, &value);
+                self.push(result, kind);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// `$@`, `$*`, `"$@"`, and `"$*"`.
+    fn expand_at(&mut self, at: bool, quoted: bool) {
+        // Take the arguments out while expanding them, instead of copying.
+        let args = mem::take(&mut self.shell.args);
+        self.expand_list(&args, at, quoted);
+        self.shell.args = args;
+    }
+
+    /// Expands the arguments (possibly modified like `${@#pattern}`) as
+    /// `$@` or `$*`.
+    fn expand_list(&mut self, args: &[Vec<u8>], at: bool, quoted: bool) {
+        // `"$*"` joins the arguments with the first character of IFS.
+        if !at && (quoted || self.no_split) {
+            let kind = if quoted { Kind::Quoted } else { Kind::Expanded };
+            let ifs = self.shell.ifs();
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 && !ifs.is_empty() {
+                    push_bytes(&mut self.fields, &ifs[..pattern::char_len(ifs)], kind);
+                }
+
+                push_bytes(&mut self.fields, arg, kind);
+            }
+
+            return;
+        }
+
+        // Otherwise, each argument becomes a separate field.
+        let kind = if quoted { Kind::Quoted } else { Kind::Expanded };
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                self.new_field(quoted);
+            }
+
+            self.push(arg, kind);
         }
     }
 
-    Ok(PatternWord::new(frags))
+    /// Expands a word into a string in the current context.
+    fn expand_text(&mut self, word: &Word) -> Result<Vec<u8>, Unwind> {
+        let mut expander = Expander::new(self.shell);
+        expander.expand_word_parts(&word.parts, false, Kind::Literal, false)?;
+        Ok(join_fields(expander.fields))
+    }
+
+    /// Fails on an unset parameter if `set -u` is enabled.
+    fn check_unset(&mut self, name: &str) -> Result<(), Unwind> {
+        if self.shell.opts.nounset && name != "@" && name != "*" {
+            return Err(expansion_error(
+                self.shell,
+                format_args!("{}: variable is not set", name),
+            ));
+        }
+
+        Ok(())
+    }
 }
 
-pub fn replace_pattern(
-    shell: &mut Shell,
-    pattern: &Word,
-    text: &str,
-    replacement: &Word,
-    replace_all: bool,
-) -> Result<String> {
-    let pat = expand_into_single_pattern_word(shell, pattern)?;
-    let dst = expand_word_into_string(shell, replacement)?;
-    Ok(crate::pattern::replace_pattern(
-        &pat,
-        text,
-        &dst,
-        replace_all,
-    ))
+fn expansion_error(shell: &mut Shell, message: impl fmt::Display) -> Unwind {
+    io::error(message);
+    shell.status = 2;
+    Unwind::Error
+}
+
+/// Returns true if the parts are just `$@` (inside double quotes).
+fn is_lone_at(parts: &[WordPart]) -> bool {
+    if parts.len() != 1 {
+        return false;
+    }
+
+    match &parts[0] {
+        WordPart::Param(param) => param.name == "@" && param.op == ParamOp::Plain,
+        _ => false,
+    }
+}
+
+fn remove_pattern<'a>(op: ParamOp, pattern: &[u8], value: &'a [u8]) -> &'a [u8] {
+    match op {
+        ParamOp::RemoveSmallestSuffix | ParamOp::RemoveLargestSuffix => {
+            let longest = op == ParamOp::RemoveLargestSuffix;
+            match pattern::match_suffix(pattern, value, longest) {
+                Some(start) => &value[..start],
+                None => value,
+            }
+        }
+        _ => {
+            let longest = op == ParamOp::RemoveLargestPrefix;
+            match pattern::match_prefix(pattern, value, longest) {
+                Some(len) => &value[len..],
+                None => value,
+            }
+        }
+    }
+}
+
+/// Counts UTF-8 characters.
+fn char_count(text: &[u8]) -> usize {
+    let mut count = 0;
+    for b in text {
+        // Skip continuation bytes.
+        if *b & 0xc0 != 0x80 {
+            count += 1;
+        }
+    }
+
+    count
+}
+
+fn join_fields(mut fields: Vec<Field>) -> Vec<u8> {
+    // Usually there's only one field: take its bytes.
+    if fields.len() == 1 {
+        return fields.swap_remove(0).bytes;
+    }
+
+    let mut text = Vec::new();
+    for (i, field) in fields.into_iter().enumerate() {
+        if i > 0 {
+            text.push(b' ');
+        }
+
+        text.extend_from_slice(&field.bytes);
+    }
+
+    text
+}
+
+fn is_ifs_whitespace(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\n'
+}
+
+/// Returns the length of the IFS character at `i` produced by an
+/// expansion, or 0 if it's not a delimiter.
+fn delim_len(field: &Field, ifs: &[u8], i: usize) -> usize {
+    if field.kinds[i] != Kind::Expanded {
+        return 0;
+    }
+
+    // Fast path for ASCII.
+    let c = field.bytes[i];
+    if c < 0x80 {
+        return if ifs.contains(&c) { 1 } else { 0 };
+    }
+
+    // A multibyte character must match a whole IFS character.
+    let len = pattern::char_len(&field.bytes[i..]);
+    let ch = &field.bytes[i..i + len];
+    let mut j = 0;
+    while j < ifs.len() {
+        let ifs_len = pattern::char_len(&ifs[j..]);
+        if &ifs[j..j + ifs_len] == ch {
+            return len;
+        }
+
+        j += ifs_len;
+    }
+
+    0
+}
+
+/// Field splitting (POSIX 2.6.5).
+/// Appends bytes to the last field.
+fn push_bytes(fields: &mut Vec<Field>, bytes: &[u8], kind: Kind) {
+    let field = fields.last_mut().unwrap();
+    for b in bytes {
+        field.bytes.push(*b);
+        field.kinds.push(kind);
+    }
+}
+
+fn split_fields(fields: Vec<Field>, ifs: &[u8]) -> Vec<Field> {
+    let mut result = Vec::new();
+    for field in fields {
+        let n = field.bytes.len();
+
+        // Skip leading IFS whitespace.
+        let mut i = 0;
+        while i < n && field.is_ws_delim(ifs, i) {
+            i += 1;
+        }
+
+        // An empty unquoted field is removed.
+        if i == n {
+            if field.quoted {
+                result.push(Field {
+                    quoted: true,
+                    ..Field::default()
+                });
+            }
+
+            continue;
+        }
+
+        // A field without delimiters is kept as is.
+        if i == 0 && !field.has_delim(ifs) {
+            result.push(field);
+            continue;
+        }
+
+        let mut first = true;
+        loop {
+            // Collect bytes until a delimiter.
+            let mut piece = Field {
+                quoted: first && field.quoted,
+                ..Field::default()
+            };
+
+            while i < n && delim_len(&field, ifs, i) == 0 {
+                piece.bytes.push(field.bytes[i]);
+                piece.kinds.push(field.kinds[i]);
+                i += 1;
+            }
+
+            result.push(piece);
+            first = false;
+            if i == n {
+                break;
+            }
+
+            // A delimiter is IFS whitespace around at most one other IFS
+            // character.
+            while i < n && field.is_ws_delim(ifs, i) {
+                i += 1;
+            }
+
+            if i < n && delim_len(&field, ifs, i) > 0 && !field.is_ws_delim(ifs, i) {
+                i += delim_len(&field, ifs, i);
+                while i < n && field.is_ws_delim(ifs, i) {
+                    i += 1;
+                }
+            }
+
+            if i == n {
+                break;
+            }
+        }
+    }
+
+    result
+}
+
+/// Pathname expansion (POSIX 2.6.6).
+fn glob_field(shell: &Shell, field: Field, result: &mut Vec<Vec<u8>>) {
+    // Build a pattern only if there's a byte which could be special.
+    let bytes = &field.bytes;
+    let may_glob = bytes.contains(&b'*') || bytes.contains(&b'?') || bytes.contains(&b'[');
+    if may_glob && !shell.opts.noglob {
+        let pattern = field.to_pattern();
+        if pattern::has_meta(&pattern) {
+            let paths = glob::glob(&pattern);
+            if !paths.is_empty() {
+                result.extend(paths);
+                return;
+            }
+        }
+    }
+
+    result.push(field.bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+    use crate::lexer::Token;
+
+    fn word(text: &str) -> Word {
+        let mut lexer = Lexer::from_bytes(text.as_bytes().to_vec());
+        let Token::Word(word, _) = lexer.next_token().unwrap() else {
+            panic!();
+        };
+
+        word
+    }
+
+    fn expand(shell: &mut Shell, text: &str) -> Vec<String> {
+        let fields = expand_words(shell, &[word(text)]).unwrap();
+        let mut strings = Vec::new();
+        for field in fields {
+            strings.push(String::from_utf8(field).unwrap());
+        }
+
+        strings
+    }
+
+    #[test]
+    fn splitting() {
+        let mut shell = Shell::new();
+        shell.set_var("x", b" a  b ".to_vec()).unwrap();
+        shell.set_var("e", b"".to_vec()).unwrap();
+        assert_eq!(expand(&mut shell, "$x"), vec!["a", "b"]);
+        assert_eq!(expand(&mut shell, "\"$x\""), vec![" a  b "]);
+        assert_eq!(expand(&mut shell, "1${x}2"), vec!["1", "a", "b", "2"]);
+        assert_eq!(expand(&mut shell, "$e"), Vec::<String>::new());
+        assert_eq!(expand(&mut shell, "\"$e\""), vec![""]);
+
+        shell.set_var("IFS", b":".to_vec()).unwrap();
+        shell.set_var("y", b"a::b:".to_vec()).unwrap();
+        assert_eq!(expand(&mut shell, "$y"), vec!["a", "", "b"]);
+    }
+
+    #[test]
+    fn positional() {
+        let mut shell = Shell::new();
+        shell.args = vec![b"a b".to_vec(), b"c".to_vec()];
+        assert_eq!(expand(&mut shell, "\"$@\""), vec!["a b", "c"]);
+        assert_eq!(expand(&mut shell, "\"x$@y\""), vec!["xa b", "cy"]);
+        assert_eq!(expand(&mut shell, "$@"), vec!["a", "b", "c"]);
+        assert_eq!(expand(&mut shell, "\"$*\""), vec!["a b c"]);
+
+        shell.args.clear();
+        assert_eq!(expand(&mut shell, "\"$@\""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn param_ops() {
+        let mut shell = Shell::new();
+        shell.set_var("f", b"a.tar.gz".to_vec()).unwrap();
+        assert_eq!(expand(&mut shell, "${f%.*}"), vec!["a.tar"]);
+        assert_eq!(expand(&mut shell, "${f%%.*}"), vec!["a"]);
+        assert_eq!(expand(&mut shell, "${f#*.}"), vec!["tar.gz"]);
+        assert_eq!(expand(&mut shell, "\"${f%\".gz\"}\""), vec!["a.tar"]);
+        assert_eq!(expand(&mut shell, "${#f}"), vec!["8"]);
+        assert_eq!(expand(&mut shell, "${u:-a b}"), vec!["a", "b"]);
+        assert_eq!(expand(&mut shell, "\"${u:-a b}\""), vec!["a b"]);
+        assert_eq!(expand(&mut shell, "${f:+set}"), vec!["set"]);
+        assert_eq!(expand(&mut shell, "${n:=new}"), vec!["new"]);
+        assert_eq!(shell.get_var("n"), Some(&b"new"[..]));
+    }
+
+    #[test]
+    fn arith() {
+        let mut shell = Shell::new();
+        shell.set_var("x", b"3".to_vec()).unwrap();
+        assert_eq!(expand(&mut shell, "$((x * 2 + $x))"), vec!["9"]);
+    }
 }

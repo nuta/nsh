@@ -1,84 +1,88 @@
-use crate::builtins::InternalCommandContext;
-use crate::process::ExitStatus;
-use std::io::Write;
+//! `echo`. Like dash, backslash escapes are always interpreted (XSI), and
+//! `-n` omits the trailing newline.
+use super::write_stdout;
+use crate::shell::Shell;
+use crate::shell::Unwind;
 
-fn handle_escape_sequence(escaped_arg: &str) -> String {
-    let mut s = String::new();
-    let mut escape = false;
-    for ch in escaped_arg.chars() {
-        match (escape, ch) {
-            (true, 'n') => {
-                s.push('\n');
-                escape = false;
+/// Processes backslash escapes. Returns false if `\c` stopped the output.
+pub fn unescape(text: &[u8], output: &mut Vec<u8>, octal_needs_zero: bool) -> bool {
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        i += 1;
+        if c != b'\\' || i == text.len() {
+            output.push(c);
+            continue;
+        }
+
+        let e = text[i];
+        i += 1;
+        match e {
+            b'a' => output.push(7),
+            b'b' => output.push(8),
+            b'c' => return false,
+            b'e' => output.push(27),
+            b'f' => output.push(12),
+            b'n' => output.push(b'\n'),
+            b'r' => output.push(b'\r'),
+            b't' => output.push(b'\t'),
+            b'v' => output.push(11),
+            b'\\' => output.push(b'\\'),
+            b'0'..=b'7' => {
+                // `\0nnn` (also `\nnn` like dash) in echo and `%b`, and
+                // `\nnn` in printf formats.
+                let mut value: u32 = 0;
+                let mut digits = 0;
+                let max_digits = if octal_needs_zero && e == b'0' { 3 } else { 2 };
+                if !(octal_needs_zero && e == b'0') {
+                    value = (e - b'0') as u32;
+                }
+
+                while digits < max_digits && i < text.len() && (b'0'..=b'7').contains(&text[i]) {
+                    value = value * 8 + (text[i] - b'0') as u32;
+                    i += 1;
+                    digits += 1;
+                }
+
+                output.push(value as u8);
             }
-            (true, 't') => {
-                s.push('\t');
-                escape = false;
+            _ => {
+                output.push(b'\\');
+                output.push(e);
             }
-            (true, 'e') => {
-                s.push('\u{1b}');
-                escape = false;
-            }
-            (true, ch) => {
-                s.push('\\');
-                s.push(ch);
-                escape = false;
-            }
-            (false, '\\') => escape = true,
-            (false, ch) => s.push(ch),
         }
     }
 
-    if escape {
-        s.push('\\');
-    }
-
-    s
+    true
 }
 
-pub fn command(ctx: &mut InternalCommandContext) -> ExitStatus {
-    let mut no_newline = false;
-    let mut escape = false;
-    let skip = match ctx.argv.get(1).map(|s| s.as_str()) {
-        Some("-e") => {
-            escape = true;
-            true
-        }
-        Some("-n") => {
-            no_newline = true;
-            true
-        }
-        Some("-ne") | Some("-en") => {
-            escape = true;
-            no_newline = true;
-            true
-        }
-        _ => false,
-    };
+pub fn echo(_shell: &mut Shell, argv: &[Vec<u8>]) -> Result<i32, Unwind> {
+    let mut args = &argv[1..];
+    let mut newline = true;
+    if !args.is_empty() && args[0] == b"-n" {
+        newline = false;
+        args = &args[1..];
+    }
 
-    let iter = ctx
-        .argv
-        .iter()
-        .skip(1 + if skip { 1 } else { 0 })
-        .enumerate();
-    for (i, escaped_arg) in iter {
-        let arg = if escape {
-            handle_escape_sequence(escaped_arg)
-        } else {
-            escaped_arg.to_string()
-        };
-
+    let mut output = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
         if i > 0 {
-            write!(ctx.stdout, " {}", arg).ok();
-        } else {
-            write!(ctx.stdout, "{}", arg).ok();
+            output.push(b' ');
+        }
+
+        if !unescape(arg, &mut output, true) {
+            newline = false;
+            break;
         }
     }
 
-    if !no_newline {
-        writeln!(ctx.stdout).ok();
+    if newline {
+        output.push(b'\n');
     }
 
-    ctx.stdout.flush().ok();
-    ExitStatus::ExitedWith(0)
+    if write_stdout(&output).is_err() {
+        return Ok(1);
+    }
+
+    Ok(0)
 }

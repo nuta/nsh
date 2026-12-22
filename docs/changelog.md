@@ -1,5 +1,9 @@
 # Change Log
 
+## v0.5.0
+
+- Rewrite from scratch
+
 ## v0.4.2 (Jul 21, 2021)
 - bash_server: Search `$PATH` for a bash executable
 

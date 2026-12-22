@@ -1,0 +1,328 @@
+//! Draws the prompt and the line being edited.
+//!
+//! Every update redraws everything from the start of the prompt. The text
+//! of the line is emitted in `push_text`, which is where syntax
+//! highlighting will go.
+use std::iter::Peekable;
+use std::str;
+
+
+/// A position on the screen, relative to the start of the prompt.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Pos {
+    row: usize,
+    col: usize,
+    columns: usize,
+}
+
+impl Pos {
+    /// Wraps to the next row if a character of `width` does not fit.
+    fn settle(&mut self, width: usize) {
+        if self.col + width > self.columns {
+            self.row += 1;
+            self.col = 0;
+        }
+    }
+
+    fn advance(&mut self, width: usize) {
+        self.settle(width);
+        self.col += width;
+    }
+
+    fn newline(&mut self) {
+        self.row += 1;
+        self.col = 0;
+    }
+}
+
+/// Returns how many columns `c` occupies (zero for combining marks).
+fn char_width(c: char) -> usize {
+    use unicode_width::UnicodeWidthChar;
+
+    c.width().unwrap_or(0)
+}
+
+/// Moves `pos` past the prompt. The prompt may contain escape sequences
+/// (colors, etc.) which take no space.
+fn advance_prompt(pos: &mut Pos, prompt: &[u8]) {
+    let text = String::from_utf8_lossy(prompt);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => pos.newline(),
+            '\r' => pos.col = 0,
+            '\t' => {
+                let width = 8 - pos.col % 8;
+                pos.advance(width);
+            }
+            '\x1b' => skip_escape(&mut chars),
+            c if c.is_control() => {}
+            c => pos.advance(char_width(c)),
+        }
+    }
+}
+
+/// Skips the rest of an escape sequence (after ESC).
+fn skip_escape(chars: &mut Peekable<str::Chars>) {
+    let Some(kind) = chars.next() else {
+        return;
+    };
+
+    match kind {
+        // CSI: ends with a byte in `@`..=`~`.
+        '[' => {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+        // OSC: ends with BEL or ST (`ESC \`).
+        ']' => {
+            while let Some(c) = chars.next() {
+                if c == '\x07' {
+                    break;
+                }
+
+                if c == '\x1b' {
+                    chars.next();
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Starts a synchronized update so the terminal draws everything at once.
+const BEGIN_SYNC: &[u8] = b"\x1b[?2026h";
+
+/// Ends the synchronized update started by `BEGIN_SYNC`.
+const END_SYNC: &[u8] = b"\x1b[?2026l";
+
+/// Hides the cursor while drawing so that it does not appear to jump.
+const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
+
+/// Shows the cursor again after drawing.
+const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+
+/// Returns the bytes which move to a new line unless the cursor is already at
+/// the left edge, so that the prompt does not erase the end of the output of
+/// a command (e.g. `printf abc`). This is the technique of zsh's `PROMPT_SP`
+/// option.
+///
+/// It prints a mark followed by spaces to fill a whole row. From the left edge,
+/// the cursor stays on the same row, and drawing the prompt erases the mark.
+/// Otherwise, it wraps to the next row and the mark stays after the output.
+pub fn fresh_line(columns: usize) -> Vec<u8> {
+    let mut out = b"\x1b[7m%\x1b[0m".to_vec();
+    out.resize(out.len() + columns.saturating_sub(1), b' ');
+    out.push(b'\r');
+    out
+}
+
+pub struct Renderer {
+    /// The row the terminal cursor is on after the last draw.
+    row: usize,
+}
+
+impl Renderer {
+    pub fn new() -> Renderer {
+        Renderer { row: 0 }
+    }
+
+    /// Forgets where the cursor was, e.g. after clearing the screen.
+    pub fn reset(&mut self) {
+        self.row = 0;
+    }
+
+    /// Returns the bytes which redraw the prompt and the line, and leave
+    /// the terminal cursor at `cursor`. The cursor is hidden while drawing.
+    pub fn draw(&mut self, prompt: &[u8], text: &[char], cursor: usize, columns: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(BEGIN_SYNC);
+        out.extend_from_slice(HIDE_CURSOR);
+        self.draw_into(&mut out, prompt, text, cursor, columns);
+        out.extend_from_slice(SHOW_CURSOR);
+        out.extend_from_slice(END_SYNC);
+        out
+    }
+
+    /// Appends the bytes which redraw the prompt and the line to `out`.
+    fn draw_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        prompt: &[u8],
+        text: &[char],
+        cursor: usize,
+        columns: usize,
+    ) {
+        // Go back to the start of the prompt and erase everything below.
+        if self.row > 0 {
+            out.extend_from_slice(format!("\x1b[{}A", self.row).as_bytes());
+        }
+
+        out.extend_from_slice(b"\r\x1b[J");
+
+        out.extend_from_slice(prompt);
+        let mut pos = Pos {
+            row: 0,
+            col: 0,
+            columns,
+        };
+        advance_prompt(&mut pos, prompt);
+
+        // Print the line, remembering where the cursor belongs.
+        let mut cursor_pos = pos;
+        for (i, c) in text.iter().enumerate() {
+            let width = char_width(*c);
+            if i == cursor {
+                cursor_pos = pos;
+                cursor_pos.settle(width);
+            }
+
+            Self::push_text(out, *c);
+            pos.advance(width);
+        }
+
+        if cursor >= text.len() {
+            cursor_pos = pos;
+            cursor_pos.settle(1);
+        }
+
+        // The terminal delays wrapping at the last column: force it so
+        // that the real cursor and our idea of it agree.
+        if pos.col == pos.columns {
+            out.extend_from_slice(b" \r");
+            pos.newline();
+        }
+
+        // Move the cursor from the end of the line to where it belongs.
+        let up = pos.row - cursor_pos.row;
+        if up > 0 {
+            out.extend_from_slice(format!("\x1b[{}A", up).as_bytes());
+        }
+
+        out.push(b'\r');
+        if cursor_pos.col > 0 {
+            out.extend_from_slice(format!("\x1b[{}C", cursor_pos.col).as_bytes());
+        }
+
+        self.row = cursor_pos.row;
+    }
+
+    /// Returns the bytes which finish the line: the cursor goes to the end
+    /// of the line, followed by `suffix` and a newline.
+    pub fn finish(
+        &mut self,
+        prompt: &[u8],
+        text: &[char],
+        suffix: &[u8],
+        columns: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(BEGIN_SYNC);
+        out.extend_from_slice(HIDE_CURSOR);
+        self.draw_into(&mut out, prompt, text, text.len(), columns);
+        out.extend_from_slice(suffix);
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(SHOW_CURSOR);
+        out.extend_from_slice(END_SYNC);
+        self.row = 0;
+        out
+    }
+
+    /// Emits one character of the line.
+    fn push_text(out: &mut Vec<u8>, c: char) {
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chars(text: &str) -> Vec<char> {
+        text.chars().collect()
+    }
+
+    #[test]
+    fn fresh_line_fills_a_row() {
+        assert_eq!(fresh_line(4), b"\x1b[7m%\x1b[0m   \r");
+    }
+
+    #[test]
+    fn simple_line() {
+        let mut r = Renderer::new();
+        let out = r.draw(b"$ ", &chars("ab"), 1, 80);
+        assert_eq!(
+            out,
+            b"\x1b[?2026h\x1b[?25l\r\x1b[J$ ab\r\x1b[3C\x1b[?25h\x1b[?2026l"
+        );
+        assert_eq!(r.row, 0);
+    }
+
+    #[test]
+    fn prompt_escapes_have_no_width() {
+        let mut pos = Pos {
+            row: 0,
+            col: 0,
+            columns: 80,
+        };
+        advance_prompt(&mut pos, b"\x1b[1;32mok\x1b[0m> ");
+        assert_eq!((pos.row, pos.col), (0, 4));
+
+        let mut pos = Pos {
+            row: 0,
+            col: 0,
+            columns: 80,
+        };
+        advance_prompt(&mut pos, b"\x1b]0;title\x07abc\nd> ");
+        assert_eq!((pos.row, pos.col), (1, 3));
+    }
+
+    #[test]
+    fn wraps_at_the_last_column() {
+        let mut r = Renderer::new();
+        // 2 + 8 characters fill a 10-column terminal exactly.
+        let out = r.draw(b"$ ", &chars("12345678"), 8, 10);
+        assert_eq!(
+            out,
+            b"\x1b[?2026h\x1b[?25l\r\x1b[J$ 12345678 \r\r\x1b[?25h\x1b[?2026l"
+        );
+        assert_eq!(r.row, 1);
+
+        // The next draw starts by going up one row.
+        let out = r.draw(b"$ ", &chars("123456789"), 9, 10);
+        assert!(out.starts_with(b"\x1b[?2026h\x1b[?25l\x1b[1A\r\x1b[J"));
+        assert!(out.ends_with(b"\r\x1b[1C\x1b[?25h\x1b[?2026l"));
+    }
+
+    #[test]
+    fn cursor_in_the_middle_of_wrapped_line() {
+        let mut r = Renderer::new();
+        let out = r.draw(b"$ ", &chars("123456789ab"), 1, 10);
+        // The cursor is on the first row, two rows above the end.
+        assert!(out.ends_with(b"\x1b[1A\r\x1b[3C\x1b[?25h\x1b[?2026l"));
+        assert_eq!(r.row, 0);
+    }
+
+    #[test]
+    fn wide_chars() {
+        let mut r = Renderer::new();
+        let out = r.draw(b"$ ", &chars("あい"), 2, 80);
+        assert!(out.ends_with(b"\r\x1b[6C\x1b[?25h\x1b[?2026l"));
+    }
+
+    #[test]
+    fn finish_shows_cursor_after_suffix() {
+        let mut r = Renderer::new();
+        let out = r.finish(b"$ ", &chars("ab"), b"^C", 80);
+        assert_eq!(
+            out,
+            b"\x1b[?2026h\x1b[?25l\r\x1b[J$ ab\r\x1b[4C^C\r\n\x1b[?25h\x1b[?2026l"
+        );
+        assert_eq!(r.row, 0);
+    }
+}

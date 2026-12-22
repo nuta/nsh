@@ -1,0 +1,284 @@
+import { describe, expect, test } from "bun:test";
+
+import { writeFileSync } from "node:fs";
+import { constants } from "node:os";
+import path from "node:path";
+
+import { NSH_BIN, tempDir } from "./helpers/shell";
+import { PROMPT, type Session, startSession } from "./helpers/terminal";
+
+describe("signals", () => {
+    test("commands inherit ignored signals", async () => {
+        await using session = await startSession();
+        await session.command("trap '' INT");
+        const output = await session.command(`sh -c 'kill -INT $$; echo "alive"'`);
+        expect(output).toContain("alive\n");
+    });
+
+    test("commands do not inherit the signal actions of the shell", async () => {
+        await using session = await startSession();
+        const script = `sh -c "kill -TERM \\$\\$; echo alive"`;
+        expect(await session.command(script)).not.toContain("alive\n");
+
+        // Also in `eval`, which runs as if it were a script.
+        expect(await session.command(`eval '${script}'`)).not.toContain("alive\n");
+    });
+
+    test("exec does not pass on the signal actions of the shell", async () => {
+        await using session = await startSession();
+        session.type("exec sh -c 'kill -TERM $$; exit 3'\r");
+        expect(await session.exited()).not.toBe(3);
+    });
+
+    test("a failed exec keeps the shell and its signal actions", async () => {
+        await using session = await startSession();
+        expect(await session.command("exec nosuchcmd")).toContain("nosuchcmd: command not found\n");
+        expect(await session.command("kill -TERM $$; echo status=$?")).toContain("status=0\n");
+    });
+
+    test("a job number is not reused while in use", async () => {
+        await using session = await startSession();
+        await session.command("sleep 0.05 & sleep 9 &");
+        await session.command("wait %1");
+        await session.command("sleep 9 &");
+        const output = await session.command("jobs; kill %2 %3");
+        expect(output).toContain("[2] - Running");
+        expect(output).toContain("[3] + Running");
+    });
+
+    test("wait returns the status of a job reported as done", async () => {
+        await using session = await startSession();
+        await session.command("(exit 5) &");
+        expect(await session.command("sleep 0.1")).toContain("Done");
+        expect(await session.command("wait $!; echo status=$?")).toContain("status=5\n");
+    });
+
+    test("output without a newline is not erased by the prompt", async () => {
+        await using session = await startSession();
+        const output = await session.command("printf partial");
+
+        // The mark and spaces fill a row, which wraps after the output.
+        expect(output).toStartWith("partial%" + " ".repeat(79) + "\r");
+    });
+
+    test("an empty line shows the primary prompt again", async () => {
+        await using session = await startSession();
+        await session.command("false");
+        for (const line of ["", "   ", "# comment"]) {
+            expect(await session.command(line)).not.toContain("> \r");
+        }
+
+        expect(await session.command("echo status=$?")).toContain("status=1\n");
+    });
+
+    test("Ctrl-C abandons the whole command", async () => {
+        await using session = await startSession();
+        for (const line of ["if true", "echo 'open", "cat <<EOF", "echo $((1 +", "echo a &&"]) {
+            session.type(line + "\r");
+            await session.waitFor("> \r");
+            session.type("abc");
+            await session.waitFor("abc");
+            session.type("\x03");
+            await session.waitFor("^C");
+            await session.waitFor(PROMPT);
+            expect(await session.command("echo status=$?")).toContain("status=130\n");
+        }
+    });
+
+    test("Ctrl-C abandons the first line", async () => {
+        await using session = await startSession();
+        session.type("echo no");
+        await session.waitFor("echo no");
+        session.type("\x03");
+        await session.waitFor("^C");
+        await session.waitFor(PROMPT);
+        expect(await session.command("echo yes")).toContain("yes\n");
+    });
+});
+
+describe("startup and exit", () => {
+    test("ENV is expanded and run", async () => {
+        using dir = tempDir();
+        writeFileSync(path.join(dir.path, "env"), "x=loaded\n");
+        await using session = await startSession({ ENV: "$DIR/env", DIR: dir.path });
+        expect(await session.command("echo x=$x")).toContain("x=loaded\n");
+    });
+
+    test("a missing ENV file is ignored", async () => {
+        await using session = await startSession({ ENV: "/nonexistent/env" });
+        expect(await session.command("echo ok")).toContain("ok\n");
+    });
+
+    test("Ctrl-D exits the shell", async () => {
+        await using session = await startSession();
+        session.type("\x04");
+        expect(await session.exited()).toBe(0);
+    });
+
+    test("set -o ignoreeof", async () => {
+        await using session = await startSession();
+        await session.command("set -o ignoreeof");
+        for (let i = 0; i < 2; i++) {
+            session.type("\x04");
+            await session.waitFor('Ctrl-D is ignored. Type "exit" to quit.');
+            await session.waitFor(PROMPT);
+        }
+
+        expect(await session.command("echo alive")).toContain("alive\n");
+        session.type("exit 3\r");
+        expect(await session.exited()).toBe(3);
+    });
+});
+
+describe("job control", () => {
+    /// Runs a command, and presses a key once it has printed "ready".
+    async function interrupt(session: Session, line: string, key: string): Promise<string> {
+        session.type(line + "\r");
+        await session.waitFor("\r\n");
+        await session.waitFor("ready");
+        session.type(key);
+        return await session.waitFor(PROMPT);
+    }
+
+    test("Ctrl-Z stops a command, and fg and bg continue it", async () => {
+        await using session = await startSession();
+        const stopped = await interrupt(session, "sh -c 'echo ready; sleep 0.3; exit 3'", "\x1a");
+        expect(stopped).toContain("[1] + Stopped sh -c 'echo ready; sleep 0.3; exit 3'\r\n");
+        expect(await session.command("echo status=$?")).toContain(`status=${128 + constants.signals.SIGTSTP}\n`);
+        expect(await session.command("jobs")).toContain("[1] + Stopped sh -c");
+
+        const output = await session.command("fg");
+        expect(output).toContain("sh -c 'echo ready; sleep 0.3; exit 3'\n");
+        expect(await session.command("echo status=$?")).toContain("status=3\n");
+        expect(await session.command("jobs; echo none")).toStartWith("none\n");
+
+        await interrupt(session, "sh -c 'echo ready; sleep 0.3; exit 4'", "\x1a");
+        expect(await session.command("bg")).toContain("[1] sh -c");
+        expect(await session.command("wait %1; echo status=$?")).toContain("status=4\n");
+    });
+
+    test("Ctrl-Z stops a whole pipeline and abandons the command line", async () => {
+        await using session = await startSession();
+        const line = "while true; do { echo ready; sleep 9; } | cat; done; echo no";
+        const output = await interrupt(session, line, "\x1a");
+        expect(output).toContain("[1] + Stopped { echo ready; sleep 9; } | cat\r\n");
+        expect(output).not.toContain("no\r\n");
+
+        // Ctrl-C ends it once it's in the foreground again.
+        session.type("fg\r");
+        await session.waitFor("| cat\r\n");
+        session.type("\x03");
+        await session.waitFor(PROMPT);
+        expect(await session.command("echo status=$?")).toContain("status=130\n");
+        expect(await session.command("jobs; echo none")).toStartWith("none\n");
+    });
+
+    test("Ctrl-C stops loops and lists", async () => {
+        await using session = await startSession();
+        const line = "while true; do sh -c 'echo ready; sleep 9'; done; echo no";
+        expect(await interrupt(session, line, "\x03")).not.toContain("no\r\n");
+        expect(await session.command("echo status=$?")).toContain("status=130\n");
+    });
+
+    test("Ctrl-C runs the trap", async () => {
+        await using session = await startSession();
+        await session.command("trap 'echo trapped' INT");
+        expect(await interrupt(session, "sh -c 'echo ready; sleep 9'", "\x03")).toContain("trapped");
+    });
+
+    test("Ctrl-Z does not stop a command substitution", async () => {
+        await using session = await startSession();
+        const line = "x=$(echo ready >&2; sleep 0.3; echo end); echo $x";
+        expect(await interrupt(session, line, "\x1a")).toContain("end\r\n");
+    });
+
+    test("a background job is stopped if it reads the terminal", async () => {
+        await using session = await startSession();
+        await session.command("sh -c 'read x; echo got=$x' &");
+        expect(await session.command("sleep 0.2")).toContain("[1] + Stopped (SIGTTIN) sh -c");
+        session.type("fg\r");
+        await session.waitFor("got=$x'\r\n");
+        session.type("hello\r");
+        await session.waitFor("got=hello\r\n");
+    });
+
+    test("the current job and job names", async () => {
+        await using session = await startSession();
+        await interrupt(session, "sh -c 'echo ready; sleep 9'", "\x1a");
+        await session.command("sleep 8 &");
+        await session.command("sleep 7 &");
+        const jobs = await session.command("jobs");
+        expect(jobs).toContain("[1] + Stopped sh -c");
+        expect(jobs).toContain("[2]   Running sleep 8\n");
+        expect(jobs).toContain("[3] - Running sleep 7\n");
+        expect(await session.command("kill %sleep")).toContain("matches more than one job");
+        expect(await session.command("kill %nosuch")).toContain("job not found");
+        await session.command("kill %?8; kill %3; kill %sh");
+        const done = await session.command("wait; sleep 0.1; jobs; echo end");
+        expect(done).not.toContain("Running");
+        expect(done).not.toContain("Stopped");
+    });
+
+    test("terminal modes changed by a stopped job are restored", async () => {
+        await using session = await startSession();
+        const script = "stty -echo -icanon; echo ready; sleep 0.2; stty -a | grep -c -e -icanon";
+        await interrupt(session, `sh -c '${script}'`, "\x1a");
+        expect(await session.command("stty -a | grep -c -e -icanon")).toStartWith("0\n");
+        expect(await session.command("fg")).toContain("\n1\n");
+
+        // A command which exits normally can change them.
+        await session.command("stty -echo; true");
+        expect(await session.command("stty -a | grep -c -e '-echo '")).toStartWith("1\n");
+    });
+
+    test("exit warns about stopped jobs once", async () => {
+        await using session = await startSession();
+        await interrupt(session, "sh -c 'echo ready; sleep 9'", "\x1a");
+        expect(await session.command("exit 5")).toContain("Some jobs are stopped. Exit again to quit anyway.\n");
+        await session.command("true");
+        expect(await session.command("exit 5")).toContain("Some jobs are stopped. Exit again to quit anyway.\n");
+        session.type("exit 5\r");
+        expect(await session.exited()).toBe(5);
+    });
+
+    test("set -b reports a job while waiting for input", async () => {
+        await using session = await startSession();
+        await session.command("set -b");
+        await session.command("(sleep 0.3; exit 2) &");
+        session.type("echo typed");
+        await session.waitFor("[1] + Done(2) ( sleep 0.3; exit 2; )\r\n");
+        await session.waitFor("echo typed");
+        session.type("\r");
+        await session.waitFor("\r\n");
+        expect(await session.waitFor("typed\r\n")).not.toContain("Done");
+        expect(await session.waitFor(PROMPT)).not.toContain("Done");
+    });
+
+    test("a nested shell gives the terminal back", async () => {
+        await using session = await startSession();
+        session.type(`sh -c '${NSH_BIN} --norc; read x; echo got=$x'\r`);
+        await session.waitFor("\r\n");
+        await session.waitFor(" $ ");
+        session.type("sleep 0; echo inner\r");
+        await session.waitFor("\r\n");
+        await session.waitFor("inner\r\n");
+        await session.waitFor(" $ ");
+        session.type("exit\r");
+        await session.waitFor("exit");
+        await Bun.sleep(100);
+        session.type("line\r");
+        await session.waitFor("got=line\r\n");
+        await session.waitFor(PROMPT);
+        expect(await session.command("echo outer")).toContain("outer\n");
+    });
+
+    test("set +m runs commands in the process group of the shell", async () => {
+        await using session = await startSession();
+        await session.command("sh -c 'ps -o pgid= -p $$' > a; ps -o pgid= -p $$ > b");
+        expect(await session.command("cmp -s a b; echo status=$?")).toContain("status=1\n");
+        await session.command("set +m");
+        await session.command("sh -c 'ps -o pgid= -p $$' > a; ps -o pgid= -p $$ > b");
+        expect(await session.command("cmp -s a b; echo status=$?")).toContain("status=0\n");
+        expect(await session.command("fg")).toContain("no job control");
+    });
+});

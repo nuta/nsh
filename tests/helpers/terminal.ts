@@ -1,0 +1,92 @@
+import { NSH_BIN, tempDir } from "./shell";
+
+const TIMEOUT_MS = 5000;
+
+/// The prompt used in tests.
+export const PROMPT = "nsh> ";
+
+/// An interactive nsh running on a pseudo terminal.
+export class Session {
+    private output = "";
+    private position = 0;
+    private dir = tempDir();
+    private proc: Bun.Subprocess;
+
+    constructor(env: Record<string, string>) {
+        const decoder = new TextDecoder();
+        this.proc = Bun.spawn([NSH_BIN], {
+            cwd: this.dir.path,
+            env: {
+                PATH: process.env.PATH ?? "/usr/bin:/bin",
+                HOME: this.dir.path,
+                LANG: "C",
+                PS1: PROMPT,
+                ...env,
+            },
+            terminal: {
+                cols: 80,
+                rows: 24,
+                data: (_terminal, data) => {
+                    this.output += decoder.decode(data, { stream: true });
+                },
+            },
+        });
+    }
+
+    /// Waits for the text to be printed after what was already waited for.
+    /// Returns the output up to the end of the text.
+    async waitFor(text: string): Promise<string> {
+        const deadline = Date.now() + TIMEOUT_MS;
+        while (true) {
+            const index = this.output.indexOf(text, this.position);
+            if (index >= 0) {
+                const start = this.position;
+                this.position = index + text.length;
+                return this.output.slice(start, this.position);
+            }
+
+            if (Date.now() > deadline) {
+                const rest = JSON.stringify(this.output.slice(this.position));
+                throw new Error(`timed out waiting for ${JSON.stringify(text)} in ${rest}`);
+            }
+
+            await Bun.sleep(5);
+        }
+    }
+
+    /// Types text as is.
+    type(text: string) {
+        this.proc.terminal!.write(text);
+    }
+
+    /// Runs a command line, and returns what was printed before the next
+    /// prompt. The line must not span multiple lines.
+    async command(line: string): Promise<string> {
+        this.type(line + "\r");
+
+        // Skip the echoed line, which ends with the cursor shown again.
+        await this.waitFor(line + "\r\x1b[");
+        await this.waitFor("\r\n");
+        const output = await this.waitFor(PROMPT);
+        return output.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replaceAll("\r\n", "\n");
+    }
+
+    /// Returns the exit status of the shell.
+    exited(): Promise<number> {
+        return this.proc.exited;
+    }
+
+    async [Symbol.asyncDispose]() {
+        this.proc.kill("SIGKILL");
+        await this.proc.exited;
+        this.proc.terminal!.close();
+        this.dir[Symbol.dispose]();
+    }
+}
+
+/// Starts an interactive shell and waits for its first prompt.
+export async function startSession(env: Record<string, string> = {}): Promise<Session> {
+    const session = new Session(env);
+    await session.waitFor(PROMPT);
+    return session;
+}

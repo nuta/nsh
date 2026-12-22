@@ -1,755 +1,1090 @@
-use crate::builtins::InternalCommandError;
-use crate::expand::*;
-use crate::parser::{
-    self, Assignment, Ast, BinaryExpr, CondExpr, Expr, HereDoc, Initializer, LocalDeclaration,
-    RunIf, Word,
-};
-use crate::pattern::{match_pattern, match_pattern_all, NoMatchesError};
-use crate::process::*;
+//! The evaluator: runs parsed commands (POSIX 2.9).
+use std::mem;
+use std::rc::Rc;
+use std::str;
+
+use crate::ast::AndOr;
+use crate::ast::Assign;
+use crate::ast::CaseItem;
+use crate::ast::Command;
+use crate::ast::Compound;
+use crate::ast::Connector;
+use crate::ast::List;
+use crate::ast::Pipeline;
+use crate::ast::Redirect;
+use crate::ast::SimpleCommand;
+use crate::builtins;
+use crate::builtins::Builtin;
+use crate::expand;
+use crate::io;
+use crate::job::Job;
+use crate::job::Launch;
+use crate::lexer::Lexer;
+use crate::lexer::ParseError;
+use crate::parser::Parser;
+use crate::pattern;
+use crate::process;
+use crate::prompt::format;
+use crate::process::Fork;
+use crate::shell::Res;
 use crate::shell::Shell;
-use crate::variable::Value;
-use failure::Error;
-use nix::unistd::{close, fork, pipe, setpgid, ForkResult, Pid};
-use std::fs::File;
-use std::io::prelude::*;
-use std::os::unix::io::FromRawFd;
-use std::os::unix::io::RawFd;
+use crate::shell::Unwind;
+use crate::signal;
+use crate::unparse;
+use crate::word::Word;
 
-type Result<I> = std::result::Result<I, Error>;
+/// The number of consecutive ends of input `set -o ignoreeof` ignores.
+const MAX_IGNORED_EOFS: usize = 50;
 
-macro_rules! bool_to_int {
-    ($e:expr) => {
-        if $e {
-            1
-        } else {
-            0
-        }
-    };
+/// What a loop does after running its body.
+enum LoopAction {
+    Next,
+    Stop,
+    Propagate(Unwind),
 }
 
-pub fn evaluate_expr(shell: &mut Shell, expr: &Expr) -> i32 {
-    match expr {
-        Expr::Expr(sub_expr) => evaluate_expr(shell, sub_expr),
-        Expr::Literal(value) => *value,
-        Expr::Parameter { name } => shell.get_var_as_i32(name).unwrap_or(0),
-        Expr::Add(BinaryExpr { lhs, rhs }) => evaluate_expr(shell, lhs) + evaluate_expr(shell, rhs),
-        Expr::Sub(BinaryExpr { lhs, rhs }) => evaluate_expr(shell, lhs) - evaluate_expr(shell, rhs),
-        Expr::Mul(BinaryExpr { lhs, rhs }) => evaluate_expr(shell, lhs) * evaluate_expr(shell, rhs),
-        Expr::Div(BinaryExpr { lhs, rhs }) => evaluate_expr(shell, lhs) / evaluate_expr(shell, rhs),
-        Expr::Assign { name, rhs } => {
-            let value = evaluate_expr(shell, rhs);
-            shell.assign(name, Value::String(value.to_string()));
-            value
-        }
-        Expr::Eq(lhs, rhs) => bool_to_int!(evaluate_expr(shell, lhs) == evaluate_expr(shell, rhs)),
-        Expr::Ne(lhs, rhs) => bool_to_int!(evaluate_expr(shell, lhs) != evaluate_expr(shell, rhs)),
-        Expr::Lt(lhs, rhs) => bool_to_int!(evaluate_expr(shell, lhs) < evaluate_expr(shell, rhs)),
-        Expr::Le(lhs, rhs) => bool_to_int!(evaluate_expr(shell, lhs) <= evaluate_expr(shell, rhs)),
-        Expr::Gt(lhs, rhs) => bool_to_int!(evaluate_expr(shell, lhs) > evaluate_expr(shell, rhs)),
-        Expr::Ge(lhs, rhs) => bool_to_int!(evaluate_expr(shell, lhs) >= evaluate_expr(shell, rhs)),
-        Expr::Inc(name) => {
-            let value = shell.get_var_as_i32(name).unwrap_or(0) + 1;
-            shell.assign(name, Value::String(value.to_string()));
-            value
-        }
-        Expr::Dec(name) => {
-            let value = shell.get_var_as_i32(name).unwrap_or(0) - 1;
-            shell.assign(name, Value::String(value.to_string()));
-            value
-        }
-    }
-}
-
-/// Evaluates a variable initializer.
-///
-/// ```
-/// this_is_string=hello_world
-///                ^^^^^^^^^^^ a string initializer
-/// this_is_array=(a b c)
-///               ^^^^^^^ an array initializer
-/// ```
-///
-pub fn evaluate_initializer(shell: &mut Shell, initializer: &Initializer) -> Result<Value> {
-    match initializer {
-        Initializer::String(ref word) => Ok(Value::String(expand_word_into_string(shell, word)?)),
-        Initializer::Array(ref words) => {
-            let elems = expand_words(shell, words)?;
-            match (elems.len(), elems.get(0)) {
-                (1, Some(body)) if body.is_empty() => {
-                    // Make `foo=()' an empty array.
-                    Ok(Value::Array(vec![]))
-                }
-                _ => Ok(Value::Array(elems)),
-            }
-        }
-    }
-}
-
-pub fn evaluate_heredoc(shell: &mut Shell, heredoc: &HereDoc) -> Result<RawFd> {
-    let mut lines = Vec::new();
-    for line in heredoc.lines() {
-        let mut words = Vec::new();
-        for word in line {
-            words.push(expand_word_into_string(shell, word)?);
-        }
-
-        lines.push(words.join(" "));
-    }
-
-    let mut body = lines.join("\n");
-    body += "\n";
-
-    let (pipe_out, pipe_in) = pipe().expect("failed to create a pipe");
-    unsafe {
-        let mut file = File::from_raw_fd(pipe_in);
-        file.write_all(body.as_bytes()).ok();
-        // Ensure that pipe_in is closed.
-        drop(file);
-    };
-
-    Ok(pipe_out)
-}
-
-fn call_function(
-    shell: &mut Shell,
-    name: &str,
-    ctx: &Context,
-    args: &[String],
-    locals: Vec<(&str, Value)>,
-) -> Result<ExitStatus> {
-    if let Some(var) = shell.get(name) {
-        if let Some(Value::Function(ref body)) = var.value() {
-            shell.enter_frame();
-            let frame = shell.current_frame_mut();
-            // Set local variables.
-            for (name, value) in locals {
-                frame.set(name, value);
-            }
-
-            // $1, $2, ...
-            frame.set_args(args);
-
-            let result = match run_command(shell, body, ctx)? {
-                ExitStatus::Return => ExitStatus::ExitedWith(0),
-                result => result,
-            };
-            shell.leave_frame();
-            return Ok(result);
-        }
-    }
-
-    // No such a function.
-    Ok(ExitStatus::ExitedWith(1))
-}
-
-fn run_simple_command(
-    shell: &mut Shell,
-    ctx: &Context,
-    argv: &[Word],
-    redirects: &[parser::Redirection],
-    assignments: &[parser::Assignment],
-) -> Result<ExitStatus> {
-    let argv = expand_words(shell, &expand_alias(shell, argv))?;
-    if argv.is_empty() {
-        // `argv` is empty. For example bash accepts `> foo.txt`; it creates an empty file
-        // named "foo.txt".
-        return Ok(ExitStatus::ExitedWith(0));
-    }
-
-    // Functions
-    let argv0 = argv[0].as_str();
-    if let Some(var) = shell.get(argv0) {
-        if var.is_function() {
-            let args: Vec<String> = argv.iter().skip(1).cloned().collect();
-            return call_function(shell, argv0, ctx, &args, vec![]);
-        }
-    }
-
-    // Internal commands
-    let result = run_internal_command(shell, &argv, ctx.stdin, ctx.stdout, ctx.stderr, redirects);
+fn loop_action(result: Res) -> LoopAction {
     match result {
-        Ok(status) => return Ok(status),
-        Err(err) => {
-            match err.find_root_cause().downcast_ref::<InternalCommandError>() {
-                Some(InternalCommandError::BadRedirection) => return Ok(ExitStatus::ExitedWith(1)),
-                Some(InternalCommandError::NotFound) => (), /* Try external command. */
-                _ => return Err(err),
-            }
-        }
+        Ok(()) => LoopAction::Next,
+        Err(Unwind::Break(1)) => LoopAction::Stop,
+        Err(Unwind::Break(n)) => LoopAction::Propagate(Unwind::Break(n - 1)),
+        Err(Unwind::Continue(1)) => LoopAction::Next,
+        Err(Unwind::Continue(n)) => LoopAction::Propagate(Unwind::Continue(n - 1)),
+        Err(unwind) => LoopAction::Propagate(unwind),
     }
-
-    // External commands
-    run_external_command(shell, ctx, argv, redirects, assignments)
 }
 
-fn run_local_command(
-    shell: &mut Shell,
-    declarations: &[parser::LocalDeclaration],
-) -> Result<ExitStatus> {
-    if shell.in_global_frame() {
-        print_err!("local variable can only be used in a function");
-        Ok(ExitStatus::ExitedWith(1))
-    } else {
-        for decl in declarations {
-            match decl {
-                LocalDeclaration::Assignment(Assignment {
-                    name, initializer, ..
-                }) => {
-                    let value = evaluate_initializer(shell, initializer)?;
-                    shell.set(name, value, true)
+fn report_parse_error(err: ParseError, lexer: &Lexer) {
+    match err {
+        ParseError::Incomplete => {
+            let message = format!("line {}: syntax error: unexpected end of input", lexer.line);
+            io::error(&message);
+        }
+        ParseError::Syntax(message) => io::error(&message),
+    }
+}
+
+/// Returns true if the list is just one simple command, which can be
+/// `exec`ed directly in a child process.
+fn is_single_simple(list: &List) -> bool {
+    list.len() == 1 && !list[0].background && is_simple_and_or(&list[0].and_or)
+}
+
+fn is_simple_and_or(and_or: &AndOr) -> bool {
+    let pipeline = &and_or.first;
+    and_or.rest.is_empty()
+        && !pipeline.bang
+        && pipeline.commands.len() == 1
+        && matches!(pipeline.commands[0], Command::Simple(_))
+}
+
+impl Shell {
+    /// Parses and runs commands one by one until the end of input.
+    pub fn run_source(&mut self, lexer: &mut Lexer) -> Res {
+        // `$?` keeps the previous status until a command runs, but the
+        // status of running no commands at all is 0.
+        let mut ran_any = false;
+        let mut num_eofs = 0;
+        loop {
+            // Aliases defined by the previous command take effect here.
+            lexer.aliases = self.aliases.clone();
+            lexer.verbose = self.opts.verbose;
+            if self.interactive && lexer.prompt.is_some() {
+                self.prepare_prompt(lexer);
+            }
+
+            let parsed = Parser::new(lexer).complete_command();
+
+            // Ctrl-C at a prompt abandons the command, even if what was typed
+            // so far is complete (e.g. in a here-document).
+            if lexer.take_interrupted() {
+                self.status = 128 + libc::SIGINT;
+                continue;
+            }
+
+            let list = match parsed {
+                Ok(Some(list)) => list,
+                Ok(None) => {
+                    // `set -o ignoreeof`: only `exit` leaves the shell. Give up
+                    // at some point in case the terminal is gone.
+                    num_eofs += 1;
+                    if self.interactive && self.opts.ignoreeof && num_eofs < MAX_IGNORED_EOFS {
+                        io::write_all(2, b"Ctrl-D is ignored. Type \"exit\" to quit.\n");
+                        lexer.clear_eof();
+                        continue;
+                    }
+
+                    if self.interactive && self.warn_stopped_jobs() {
+                        lexer.clear_eof();
+                        continue;
+                    }
+
+                    if !ran_any {
+                        self.status = 0;
+                    }
+
+                    return Ok(());
                 }
-                LocalDeclaration::Name(name) => shell.define(name, true),
-            }
-        }
+                Err(err) => {
+                    report_parse_error(err, lexer);
+                    self.status = 2;
+                    if self.interactive {
+                        lexer.discard_line();
+                        continue;
+                    }
 
-        Ok(ExitStatus::ExitedWith(0))
-    }
-}
-
-fn run_if_command(
-    shell: &mut Shell,
-    ctx: &Context,
-    condition: &[parser::Term],
-    then_part: &[parser::Term],
-    elif_parts: &[parser::ElIf],
-    else_part: &Option<Vec<parser::Term>>,
-    _redirections: &[parser::Redirection],
-) -> Result<ExitStatus> {
-    // then
-    let result = run_terms(shell, condition, ctx.stdin, ctx.stdout, ctx.stderr);
-    if result == ExitStatus::ExitedWith(0) {
-        return Ok(run_terms(
-            shell, then_part, ctx.stdin, ctx.stdout, ctx.stderr,
-        ));
-    }
-
-    // elif
-    for elif in elif_parts {
-        let result = run_terms(shell, &elif.condition, ctx.stdin, ctx.stdout, ctx.stderr);
-        if result == ExitStatus::ExitedWith(0) {
-            return Ok(run_terms(
-                shell, then_part, ctx.stdin, ctx.stdout, ctx.stderr,
-            ));
-        }
-    }
-
-    // else
-    if let Some(else_part) = else_part {
-        return Ok(run_terms(
-            shell, else_part, ctx.stdin, ctx.stdout, ctx.stderr,
-        ));
-    }
-
-    Ok(ExitStatus::ExitedWith(0))
-}
-
-fn run_case_command(
-    shell: &mut Shell,
-    ctx: &Context,
-    word: &parser::Word,
-    cases: &[parser::CaseItem],
-) -> Result<ExitStatus> {
-    let word = expand_word_into_string(shell, word)?;
-    for case in cases {
-        for pattern in &case.patterns {
-            let pattern = expand_into_single_pattern_word(shell, pattern)?;
-            if match_pattern(&pattern, &word) {
-                return Ok(run_terms(
-                    shell, &case.body, ctx.stdin, ctx.stdout, ctx.stderr,
-                ));
-            }
-        }
-    }
-
-    Ok(ExitStatus::ExitedWith(0))
-}
-
-fn run_while_command(
-    shell: &mut Shell,
-    ctx: &Context,
-    condition: &[parser::Term],
-    body: &[parser::Term],
-) -> Result<ExitStatus> {
-    let mut last_result = ExitStatus::ExitedWith(0);
-    loop {
-        let result = run_terms(shell, condition, ctx.stdin, ctx.stdout, ctx.stderr);
-        if result != ExitStatus::ExitedWith(0) {
-            break;
-        }
-
-        last_result = run_terms(shell, body, ctx.stdin, ctx.stdout, ctx.stderr);
-    }
-
-    Ok(last_result)
-}
-
-fn run_for_command(
-    shell: &mut Shell,
-    ctx: &Context,
-    var_name: &str,
-    words: &[Word],
-    body: &[parser::Term],
-) -> Result<ExitStatus> {
-    'for_loop: for unexpanded_word in words {
-        let expanded_words = expand_word_into_vec(shell, unexpanded_word, &shell.ifs())?;
-        for pattern_word in expanded_words {
-            for value in pattern_word.expand_glob()? {
-                shell.set(var_name, Value::String(value), false);
-
-                let result = run_terms(shell, body, ctx.stdin, ctx.stdout, ctx.stderr);
-                match result {
-                    ExitStatus::Break => break 'for_loop,
-                    ExitStatus::Continue => (),
-                    ExitStatus::Return => return Ok(result),
-                    _ => (),
+                    return Err(Unwind::Error);
                 }
-            }
-        }
-    }
-
-    Ok(ExitStatus::ExitedWith(0))
-}
-
-fn run_arith_for_command(
-    shell: &mut Shell,
-    ctx: &Context,
-    init: &Expr,
-    cond: &Expr,
-    update: &Expr,
-    body: &[parser::Term],
-) -> Result<ExitStatus> {
-    evaluate_expr(shell, init);
-
-    'for_loop: while evaluate_expr(shell, cond) == 1 {
-        let result = run_terms(shell, body, ctx.stdin, ctx.stdout, ctx.stderr);
-        match result {
-            ExitStatus::Break => break 'for_loop,
-            ExitStatus::Continue => (),
-            ExitStatus::Return => return Ok(result),
-            _ => (),
-        }
-
-        evaluate_expr(shell, update);
-    }
-
-    Ok(ExitStatus::ExitedWith(0))
-}
-
-fn run_command(shell: &mut Shell, command: &parser::Command, ctx: &Context) -> Result<ExitStatus> {
-    if shell.noexec {
-        return Ok(ExitStatus::NoExec);
-    }
-
-    trace!("run_command: {:?}", command);
-    let result = match command {
-        parser::Command::SimpleCommand {
-            argv,
-            redirects,
-            assignments,
-        } => run_simple_command(shell, ctx, argv, redirects, assignments)?,
-        parser::Command::If {
-            condition,
-            then_part,
-            elif_parts,
-            else_part,
-            redirects,
-        } => run_if_command(
-            shell, ctx, condition, then_part, elif_parts, else_part, redirects,
-        )?,
-        parser::Command::While { condition, body } => {
-            run_while_command(shell, ctx, condition, body)?
-        }
-        parser::Command::Case { word, cases } => run_case_command(shell, ctx, word, cases)?,
-        parser::Command::For {
-            var_name,
-            words,
-            body,
-        } => run_for_command(shell, ctx, var_name, words, body)?,
-        parser::Command::ArithFor {
-            init,
-            cond,
-            update,
-            body,
-        } => run_arith_for_command(shell, ctx, init, cond, update, body)?,
-        parser::Command::LocalDef { declarations } => run_local_command(shell, declarations)?,
-        parser::Command::FunctionDef { name, body } => {
-            shell.set(name, Value::Function(body.clone()), true);
-            ExitStatus::ExitedWith(0)
-        }
-        parser::Command::Assignment { assignments } => {
-            for assign in assignments {
-                let value = evaluate_initializer(shell, &assign.initializer)?;
-                shell.assign(&assign.name, value)
-            }
-            ExitStatus::ExitedWith(0)
-        }
-        parser::Command::Cond(expr) => {
-            let result = evaluate_cond(shell, expr)?;
-            if result {
-                ExitStatus::ExitedWith(0)
-            } else {
-                ExitStatus::ExitedWith(1)
-            }
-        }
-        parser::Command::Group { terms } => {
-            run_terms(shell, terms, ctx.stdin, ctx.stdout, ctx.stderr)
-        }
-        parser::Command::SubShellGroup { terms } => {
-            let pid = spawn_subshell(shell, terms, ctx)?;
-            let status = wait_child(pid).unwrap_or(1);
-            ExitStatus::ExitedWith(status)
-        }
-        parser::Command::Return { status } => {
-            if let Some(status) = status {
-                shell.set_last_status(*status);
-            }
-
-            ExitStatus::Return
-        }
-        parser::Command::Break => ExitStatus::Break,
-        parser::Command::Continue => ExitStatus::Continue,
-    };
-
-    Ok(result)
-}
-
-/// Runs commands in a subshell (`$()` or `<()`).
-pub fn eval_in_subshell(shell: &mut Shell, terms: &[parser::Term]) -> Result<(i32, i32)> {
-    let (pipe_out, pipe_in) = pipe().expect("failed to create a pipe");
-
-    let ctx = Context {
-        stdin: 0,
-        stdout: pipe_in,
-        stderr: 2,
-        pgid: None,
-        background: false,
-        interactive: false,
-    };
-
-    let pid = spawn_subshell(shell, terms, &ctx)?;
-    close(pipe_in).ok();
-    let status = wait_child(pid).unwrap_or(1);
-    Ok((status, pipe_out))
-}
-
-fn spawn_subshell(shell: &mut Shell, terms: &[parser::Term], ctx: &Context) -> Result<Pid> {
-    match unsafe { fork() }.expect("failed to fork") {
-        ForkResult::Parent { child } => Ok(child),
-        ForkResult::Child => {
-            let status = match run_terms(shell, terms, ctx.stdin, ctx.stdout, ctx.stderr) {
-                ExitStatus::ExitedWith(status) => status,
-                _ => 1,
             };
 
-            std::process::exit(status);
+            num_eofs = 0;
+
+            // A line without commands keeps `$?`.
+            if list.is_empty() {
+                continue;
+            }
+
+            ran_any = true;
+            let warned = self.exit_warned;
+            let result = self.run_list(&list);
+
+            // The warning about stopped jobs is only for the next command.
+            if warned && self.interactive && result != Err(Unwind::Exit) {
+                self.exit_warned = false;
+            }
+
+            match result {
+                Ok(()) => {}
+                Err(Unwind::Error) if self.interactive => {}
+                Err(Unwind::Interrupt) if self.interactive => {
+                    // Move past the `^C` echoed by the terminal.
+                    io::write_all(2, b"\n");
+                }
+                Err(Unwind::Break(_) | Unwind::Continue(_)) if self.loop_depth == 0 => {}
+                Err(unwind) => return Err(unwind),
+            }
         }
     }
-}
 
-// Creates a pipeline and runs commands.
-fn run_pipeline(
-    shell: &mut Shell,
-    code: &str,
-    pipeline: &parser::Pipeline,
-    pipeline_stdin: RawFd,
-    pipeline_stdout: RawFd,
-    stderr: RawFd,
-    background: bool,
-) -> ExitStatus {
-    // Invoke commands in a pipeline.
-    let mut last_result = None;
-    let mut iter = pipeline.commands.iter().peekable();
-    let mut childs = Vec::new();
-    let mut stdin = pipeline_stdin;
-    let mut pgid = None;
-    while let Some(command) = iter.next() {
-        let stdout;
-        let pipes = if iter.peek().is_some() {
-            // There is a next command in the pipeline (e.g. date in
-            // `date | hexdump`). Create and connect a pipe.
-            let (pipe_out, pipe_in) = pipe().expect("failed to create a pipe");
-            stdout = pipe_in;
-            Some((pipe_out, pipe_in))
-        } else {
-            // The last command in the pipeline.
-            stdout = pipeline_stdout;
-            None
+    /// Parses and runs a string (`eval`, traps).
+    pub fn run_string(&mut self, text: Vec<u8>) -> Res {
+        let mut lexer = Lexer::from_bytes(text);
+        lexer.line = self.line;
+        let interactive = self.interactive;
+        self.interactive = false;
+        let result = self.run_source(&mut lexer);
+        self.interactive = interactive;
+        result
+    }
+
+    fn prepare_prompt(&mut self, lexer: &mut Lexer) {
+        // The line editor may have reported some jobs.
+        if let Some(prompt) = &mut lexer.prompt {
+            for id in mem::take(&mut prompt.editor.reported_jobs) {
+                self.mark_job_reported(id);
+            }
+        }
+
+        self.report_jobs();
+
+        // Without PS1, show the built-in default prompt.
+        let ps1 = match self.get_var("PS1") {
+            Some(_) => self.expand_value("PS1"),
+            None => {
+                let context = format::Context {
+                    cwd: self.get_var("PWD").unwrap_or_default(),
+                    home: self.get_var("HOME"),
+                };
+                format::render(&format::default_format(), &context)
+            }
         };
 
-        let result = run_command(
-            shell,
-            command,
-            &Context {
-                stdin,
-                stdout,
-                stderr,
-                pgid,
-                background,
-                interactive: shell.interactive(),
-            },
-        );
+        let ps2 = self.expand_value("PS2");
+        if let Some(prompt) = &mut lexer.prompt {
+            prompt.ps1 = ps1;
+            prompt.ps2 = ps2;
+            prompt.first = true;
+            prompt.editor.watches = Vec::new();
+            if self.opts.notify {
+                prompt.editor.watches = self.watch_jobs();
+            }
+        }
+    }
 
-        if let Some((pipe_out, pipe_in)) = pipes {
-            stdin = pipe_out;
-            // `pipe_in` is used by a child process and is no longer needed.
-            close(pipe_in).expect("failed to close pipe_in");
+    /// Returns the value of a variable after parameter expansion (prompts and
+    /// `ENV`).
+    pub fn expand_value(&mut self, name: &str) -> Vec<u8> {
+        let text = match self.get_var(name) {
+            Some(value) => value.to_vec(),
+            None => Vec::new(),
+        };
+        let Ok(word) = crate::lexer::parse_quoted_text(text.clone(), self.aliases.clone()) else {
+            return text;
+        };
+
+        let status = self.status;
+        let result = expand::expand_quoted(self, &word);
+        self.status = status;
+        match result {
+            Ok(prompt) => prompt,
+            Err(_) => text,
+        }
+    }
+
+    pub fn run_list(&mut self, list: &List) -> Res {
+        for item in list {
+            // `set -n`: read commands but don't execute them.
+            if self.opts.noexec && !self.interactive {
+                return Ok(());
+            }
+
+            if item.background {
+                self.run_background(&item.and_or)?;
+            } else {
+                self.run_and_or(&item.and_or)?;
+            }
         }
 
-        last_result = match result {
-            Ok(ExitStatus::Running(pid)) => {
-                if pgid.is_none() {
-                    // The first child (the process group leader) pid is used for pgid.
-                    pgid = Some(pid);
+        Ok(())
+    }
+
+    fn run_and_or(&mut self, and_or: &AndOr) -> Res {
+        self.run_pipeline_checked(&and_or.first, !and_or.rest.is_empty())?;
+        for (i, (connector, pipeline)) in and_or.rest.iter().enumerate() {
+            let run = match connector {
+                Connector::And => self.status == 0,
+                Connector::Or => self.status != 0,
+            };
+
+            if run {
+                let last = i + 1 == and_or.rest.len();
+                self.run_pipeline_checked(pipeline, !last)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Runs a pipeline and then handles traps and `set -e`.
+    fn run_pipeline_checked(&mut self, pipeline: &Pipeline, not_last: bool) -> Res {
+        // `set -e` is ignored for all but the last pipeline of an AND-OR
+        // list, and for pipelines starting with `!`.
+        let suppress = not_last || pipeline.bang;
+        if suppress {
+            self.errexit_suppressed += 1;
+        }
+
+        // Commands inside a compound command update `errexit_ignored`.
+        self.errexit_ignored = false;
+        let result = self.run_pipeline(pipeline);
+        if suppress {
+            self.errexit_suppressed -= 1;
+        }
+
+        result?;
+        self.run_pending_traps()?;
+
+        // A compound command (other than a subshell) whose status comes
+        // from a command where `set -e` was ignored doesn't exit.
+        let inherited = self.errexit_ignored && is_compound(pipeline);
+        self.errexit_ignored = suppress || inherited;
+        if !suppress
+            && !inherited
+            && self.status != 0
+            && self.opts.errexit
+            && self.errexit_suppressed == 0
+        {
+            return Err(Unwind::Exit);
+        }
+
+        Ok(())
+    }
+
+    fn run_pipeline(&mut self, pipeline: &Pipeline) -> Res {
+        // The pipefail setting when the pipeline starts is the one that
+        // determines its exit status.
+        let pipefail = self.opts.pipefail;
+        if pipeline.commands.len() == 1 {
+            self.run_command(&pipeline.commands[0])?;
+        } else {
+            self.run_multi_pipeline(&pipeline.commands, pipefail)?;
+        }
+
+        if pipeline.bang {
+            self.status = if self.status == 0 { 1 } else { 0 };
+        }
+
+        Ok(())
+    }
+
+    /// Runs each command of `a | b | c` in a child process.
+    fn run_multi_pipeline(&mut self, commands: &[Command], pipefail: bool) -> Res {
+        // Show the current states to `jobs | cmd`.
+        if !self.jobs.is_empty() {
+            self.reap_jobs();
+        }
+
+        let mut launch = self.launch(true);
+        let mut pids = Vec::new();
+        if let Err(unwind) = self.start_pipeline(commands, &mut launch, &mut pids) {
+            self.end_foreground(&launch, false);
+            return Err(unwind);
+        }
+
+        // The exit status is the last command's, or with pipefail the
+        // status of the last command that failed.
+        let mut job = Job::new(&pids, launch.pgid, String::new());
+        job.pipefail = pipefail;
+        if self.is_job_control_active() {
+            job.command = unparse::commands(commands);
+        }
+
+        self.wait_foreground(&launch, job)
+    }
+
+    /// Starts the commands of a pipeline.
+    fn start_pipeline(
+        &mut self,
+        commands: &[Command],
+        launch: &mut Launch,
+        pids: &mut Vec<i32>,
+    ) -> Res {
+        let mut stdin_fd = None;
+        for (i, command) in commands.iter().enumerate() {
+            let last = i + 1 == commands.len();
+            let mut pipe_fds = None;
+            if !last {
+                pipe_fds = Some(process::pipe()?);
+            }
+
+            let pid = match self.fork_in_job(launch)? {
+                Fork::Child => self.run_pipeline_child(command, stdin_fd, pipe_fds),
+                Fork::Parent(pid) => pid,
+            };
+
+            // The next command reads from this command's pipe.
+            pids.push(pid);
+            if let Some(fd) = stdin_fd {
+                process::close(fd);
+            }
+
+            stdin_fd = None;
+            if let Some((read_fd, write_fd)) = pipe_fds {
+                process::close(write_fd);
+                stdin_fd = Some(read_fd);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Runs a command of a pipeline in the child process.
+    fn run_pipeline_child(
+        &mut self,
+        command: &Command,
+        stdin_fd: Option<i32>,
+        pipe_fds: Option<(i32, i32)>,
+    ) -> ! {
+        // Connect the previous pipe to stdin and the next one to stdout.
+        if let Some(fd) = stdin_fd {
+            process::move_fd(fd, 0);
+        }
+
+        if let Some((read_fd, write_fd)) = pipe_fds {
+            process::close(read_fd);
+            process::move_fd(write_fd, 1);
+        }
+
+        self.enter_subshell();
+        self.exec_in_place = matches!(command, Command::Simple(_));
+        let result = self.run_command(command);
+        self.exit_child(result);
+    }
+
+    /// Runs `command &`.
+    fn run_background(&mut self, and_or: &AndOr) -> Res {
+        let job_control = self.is_job_control_active();
+        let mut launch = self.launch(false);
+        match self.fork_in_job(&mut launch)? {
+            Fork::Child => {
+                self.enter_subshell();
+
+                // Without job control, async commands ignore SIGINT and
+                // SIGQUIT, and read from /dev/null (POSIX 2.9.3.1).
+                if !job_control {
+                    signal::set_ignore(libc::SIGINT);
+                    signal::set_ignore(libc::SIGQUIT);
+                    let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+                    if null >= 0 {
+                        process::move_fd(null, 0);
+                    }
                 }
 
-                if shell.interactive {
-                    setpgid(pid, pgid.unwrap()).expect("failed to setpgid");
+                self.exec_in_place = is_simple_and_or(and_or);
+                let result = self.run_and_or(and_or);
+                self.exit_child(result);
+            }
+            Fork::Parent(pid) => {
+                let job = Job::new(&[pid], launch.pgid, unparse::and_or(and_or));
+                let id = self.add_job(job);
+                if self.interactive {
+                    io::write_fmt(format_args!("[{}] {}\n", id, pid));
                 }
 
-                childs.push(pid);
-                Some(ExitStatus::Running(pid))
+                self.last_bg = Some(pid);
+                self.status = 0;
+                Ok(())
             }
-            Ok(ExitStatus::ExitedWith(status)) => Some(ExitStatus::ExitedWith(status)),
-            Ok(ExitStatus::Break) => {
-                last_result = Some(ExitStatus::Break);
+        }
+    }
+
+    pub fn run_command(&mut self, command: &Command) -> Res {
+        match command {
+            Command::Simple(cmd) => self.run_simple(cmd),
+            Command::Compound(compound, redirects, line) => {
+                self.line = *line;
+                self.exec_in_place = false;
+                let Ok(undo) = self.apply_redirects(redirects, true) else {
+                    self.status = 1;
+                    return Ok(());
+                };
+
+                let result = self.run_compound(compound);
+                self.restore_redirects(undo);
+                result
+            }
+            Command::FuncDef(name, body) => {
+                self.functions.insert(name.clone(), body.clone());
+                self.status = 0;
+                Ok(())
+            }
+        }
+    }
+
+    fn run_compound(&mut self, compound: &Compound) -> Res {
+        match compound {
+            Compound::Brace(list) => self.run_list(list),
+            Compound::Subshell(list) => self.run_subshell(list),
+            Compound::If {
+                branches,
+                else_body,
+            } => self.run_if(branches, else_body.as_ref()),
+            Compound::While { cond, body, until } => self.run_while(cond, body, *until),
+            Compound::For { var, words, body } => self.run_for(var, words.as_deref(), body),
+            Compound::Case { word, items } => self.run_case(word, items),
+        }
+    }
+
+    fn run_if(&mut self, branches: &[(List, List)], else_body: Option<&List>) -> Res {
+        for (cond, body) in branches {
+            self.run_condition(cond)?;
+            if self.status == 0 {
+                return self.run_list(body);
+            }
+        }
+
+        // No branch matched and there's no `else`.
+        let Some(body) = else_body else {
+            self.status = 0;
+            return Ok(());
+        };
+
+        self.run_list(body)
+    }
+
+    fn run_case(&mut self, word: &Word, items: &[CaseItem]) -> Res {
+        let subject = expand::expand_word(self, word)?;
+        for (index, item) in items.iter().enumerate() {
+            for pattern in &item.patterns {
+                let pattern = expand::expand_pattern(self, pattern)?;
+                // An empty body (e.g. `x) ;;`) has status 0.
+                if pattern::matches(&pattern, &subject) {
+                    if item.body.is_empty() {
+                        self.status = 0;
+                    }
+
+                    return self.run_case_bodies(&items[index..]);
+                }
+            }
+        }
+
+        // No pattern matched.
+        self.status = 0;
+        Ok(())
+    }
+
+    /// Runs the body of the first item, and the following ones as long as
+    /// they are terminated by `;&`.
+    fn run_case_bodies(&mut self, items: &[CaseItem]) -> Res {
+        for item in items {
+            self.run_list(&item.body)?;
+            if !item.fallthrough {
                 break;
             }
-            Ok(ExitStatus::Continue) => {
-                last_result = Some(ExitStatus::Continue);
+        }
+
+        Ok(())
+    }
+
+    /// Runs a condition of `if`, `while`, or `until`, where `set -e` is
+    /// ignored.
+    fn run_condition(&mut self, cond: &List) -> Res {
+        self.errexit_suppressed += 1;
+        let result = self.run_list(cond);
+        self.errexit_suppressed -= 1;
+        result
+    }
+
+    fn run_while(&mut self, cond: &List, body: &List, until: bool) -> Res {
+        self.loop_depth += 1;
+        let result = self.run_while_loop(cond, body, until);
+        self.loop_depth -= 1;
+        result
+    }
+
+    fn run_while_loop(&mut self, cond: &List, body: &List, until: bool) -> Res {
+        // The status is the last body's status, or 0 if it never ran.
+        let mut status = 0;
+        loop {
+            // `continue` in the condition starts the next iteration.
+            let cond_result = self.run_condition(cond);
+            let continued = cond_result.is_err();
+            match loop_action(cond_result) {
+                LoopAction::Next if continued => continue,
+                LoopAction::Next => {}
+                LoopAction::Stop => break,
+                LoopAction::Propagate(unwind) => return Err(unwind),
+            }
+
+            if (self.status == 0) == until {
                 break;
             }
-            Ok(ExitStatus::Return) => {
-                last_result = Some(ExitStatus::Return);
-                break;
-            }
-            Ok(ExitStatus::NoExec) => {
-                last_result = Some(ExitStatus::NoExec);
-                break;
-            }
-            Err(err) => {
-                if err
-                    .find_root_cause()
-                    .downcast_ref::<NoMatchesError>()
-                    .is_some()
-                {
-                    print_err!("error: no matches");
-                    last_result = Some(ExitStatus::ExitedWith(1));
+
+            match loop_action(self.run_list(body)) {
+                LoopAction::Next => status = self.status,
+                LoopAction::Stop => {
+                    status = 0;
                     break;
                 }
-
-                // TODO:
-                unreachable!();
+                LoopAction::Propagate(unwind) => return Err(unwind),
             }
-        };
+        }
+
+        self.status = status;
+        Ok(())
     }
 
-    // Wait for the last command in the pipeline.
-    let last_status = match last_result {
-        Some(ExitStatus::ExitedWith(status)) => {
-            shell.set_last_status(status);
-            ExitStatus::ExitedWith(status)
-        }
-        Some(ExitStatus::Running(_)) => {
-            let cmd_name = code.to_owned();
-            let job = shell.create_job(cmd_name, pgid.unwrap(), childs);
+    fn run_for(&mut self, var: &str, words: Option<&[Word]>, body: &List) -> Res {
+        let items = match words {
+            Some(words) => expand::expand_words(self, words)?,
+            None => self.args.clone(),
+        };
 
-            if !shell.interactive {
-                if background {
-                    // Update `$!`.
-                    run_in_background(shell, &job, false);
+        // Without items the status is 0; otherwise `$?` in the body is
+        // the status before the loop.
+        if items.is_empty() {
+            self.status = 0;
+        }
+
+        self.loop_depth += 1;
+        let result = self.run_for_loop(var, items, body);
+        self.loop_depth -= 1;
+        result
+    }
+
+    fn run_for_loop(&mut self, var: &str, items: Vec<Vec<u8>>, body: &List) -> Res {
+        for item in items {
+            if let Err(err) = self.set_var(var, item) {
+                io::error(err);
+                self.status = 1;
+                return Err(Unwind::Error);
+            }
+
+            match loop_action(self.run_list(body)) {
+                LoopAction::Next => {}
+                LoopAction::Stop => break,
+                LoopAction::Propagate(unwind) => return Err(unwind),
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Runs `( list )` in a child process.
+    fn run_subshell(&mut self, list: &List) -> Res {
+        let mut launch = self.launch(true);
+        match self.fork_in_job(&mut launch)? {
+            Fork::Child => {
+                self.enter_subshell();
+                self.exec_in_place = is_single_simple(list);
+                let result = self.run_list(list);
+                self.exit_child(result);
+            }
+            Fork::Parent(pid) => {
+                let mut job = Job::new(&[pid], launch.pgid, String::new());
+                if self.is_job_control_active() {
+                    job.command = unparse::subshell(list);
                 }
 
-                match wait_for_job(shell, &job) {
-                    ProcessState::Completed(status) => {
-                        shell.set_last_status(status);
-                        ExitStatus::ExitedWith(status)
-                    }
-                    ProcessState::Stopped(_) => ExitStatus::Running(pgid.unwrap()),
-                    _ => unreachable!(),
+                self.wait_foreground(&launch, job)
+            }
+        }
+    }
+
+    /// Runs `$(list)` and returns its output without trailing newlines.
+    pub fn command_subst(&mut self, list: &List) -> Result<Vec<u8>, Unwind> {
+        // Show the current states to `$(jobs)`.
+        if !self.jobs.is_empty() {
+            self.reap_jobs();
+        }
+
+        // It runs in the process group of the shell, which nothing would
+        // continue if it was stopped by Ctrl-Z.
+        let ignore_stop = self.is_job_control_active()
+            && self.interactive_signals
+            && !self.traps.contains_key(&libc::SIGTSTP);
+
+        let (read_fd, write_fd) = process::pipe()?;
+        match process::fork()? {
+            Fork::Child => {
+                process::close(read_fd);
+                process::move_fd(write_fd, 1);
+                self.enter_subshell();
+                if ignore_stop {
+                    signal::set_ignore(libc::SIGTSTP);
                 }
-            } else if background {
-                run_in_background(shell, &job, false);
-                ExitStatus::Running(pgid.unwrap())
-            } else {
-                match run_in_foreground(shell, &job, false) {
-                    ProcessState::Completed(status) => ExitStatus::ExitedWith(status),
-                    ProcessState::Stopped(_) => ExitStatus::Running(pgid.unwrap()),
-                    _ => unreachable!(),
+
+                self.exec_in_place = is_single_simple(list);
+                let result = self.run_list(list);
+                self.exit_child(result);
+            }
+            Fork::Parent(pid) => {
+                process::close(write_fd);
+                let mut output = process::read_all(read_fd);
+                process::close(read_fd);
+
+                let status = self.wait_pid(pid);
+                self.subst_status = status;
+                self.status = status;
+
+                while output.last() == Some(&b'\n') {
+                    output.pop();
                 }
-            }
-        }
-        Some(ExitStatus::Break) => {
-            return ExitStatus::Break;
-        }
-        Some(ExitStatus::Continue) => {
-            return ExitStatus::Continue;
-        }
-        Some(ExitStatus::Return) => {
-            return ExitStatus::Return;
-        }
-        Some(ExitStatus::NoExec) => {
-            return ExitStatus::NoExec;
-        }
-        None => {
-            trace!("nothing to execute");
-            ExitStatus::ExitedWith(0)
-        }
-    };
 
-    if shell.errexit {
-        if let ExitStatus::ExitedWith(status) = last_status {
-            if status != 0 {
-                std::process::exit(status);
+                Ok(output)
             }
         }
     }
 
-    last_status
-}
+    fn run_simple(&mut self, cmd: &SimpleCommand) -> Res {
+        self.line = cmd.line;
 
-/// Runs pipelines.
-pub fn run_terms(
-    shell: &mut Shell,
-    terms: &[parser::Term],
-    stdin: RawFd,
-    stdout: RawFd,
-    stderr: RawFd,
-) -> ExitStatus {
-    let mut last_status = ExitStatus::ExitedWith(0);
-    for term in terms {
-        for pipeline in &term.pipelines {
-            // Should we execute the pipline?
-            match (last_status, &pipeline.run_if) {
-                (ExitStatus::ExitedWith(0), RunIf::Success) => (),
-                (ExitStatus::ExitedWith(_), RunIf::Failure) => (),
-                (ExitStatus::Break, _) => return ExitStatus::Break,
-                (ExitStatus::Continue, _) => return ExitStatus::Continue,
-                (ExitStatus::Return, _) => return ExitStatus::Return,
-                (_, RunIf::Always) => (),
-                _ => continue,
-            }
+        // Only `exec` directly if there's no EXIT trap to run afterwards.
+        let in_place = mem::take(&mut self.exec_in_place) && self.traps.is_empty();
 
-            last_status = run_pipeline(
-                shell,
-                &term.code,
-                pipeline,
-                stdin,
-                stdout,
-                stderr,
-                term.background,
-            );
+        self.subst_status = 0;
+        let argv = expand::expand_command_words(self, &cmd.words)?;
+
+        // Without a command name, each assignment is visible to the next one.
+        if argv.is_empty() {
+            return self.run_assignments(&cmd.assigns, &cmd.redirects);
         }
+
+        let assigns = self.expand_assigns(&cmd.assigns)?;
+
+        if self.opts.xtrace {
+            self.trace(&assigns, &argv);
+        }
+
+        self.run_argv(&argv, &assigns, &cmd.redirects, false, in_place)
     }
 
-    last_status
-}
-
-/// Run CondEx command (`[[ ... ]]`).
-pub fn evaluate_cond_primary(shell: &mut Shell, cond: &CondExpr) -> Result<String> {
-    match cond {
-        CondExpr::Word(word) => expand_word_into_string(shell, word),
-        _ => Err(format_err!("cond: expected word")),
-    }
-}
-
-/// Run CondEx command (`[[ ... ]]`).
-pub fn evaluate_cond(shell: &mut Shell, cond: &CondExpr) -> Result<bool> {
-    macro_rules! eval_as_string {
-        ($expr:expr) => {
-            evaluate_cond_primary(shell, $expr)?
-        };
-    }
-
-    macro_rules! unwrap_word {
-        ($expr:expr) => {
-            match $expr {
-                CondExpr::Word(word) => word,
-                _ => {
-                    return Err(format_err!("cond: expected word"));
+    /// Expands the assignments before a command name. Each one is visible to
+    /// the next ones (`a=1 b=$a cmd`), but not set in the shell afterwards.
+    fn expand_assigns(&mut self, assigns: &[Assign]) -> Result<Vec<(String, Vec<u8>)>, Unwind> {
+        let mut expanded = Vec::new();
+        let mut saved_vars = Vec::new();
+        for assign in assigns {
+            let value = match expand::expand_assignment(self, &assign.value) {
+                Ok(value) => value,
+                Err(unwind) => {
+                    self.restore_vars(saved_vars);
+                    return Err(unwind);
                 }
+            };
+
+            // Errors (read-only variables) are reported when running the
+            // command.
+            let saved = self.vars.get(&assign.name).cloned();
+            if self.set_var(&assign.name, value.clone()).is_ok() {
+                saved_vars.push((assign.name.clone(), saved));
             }
-        };
-    }
 
-    macro_rules! eval_as_bool {
-        ($expr:expr) => {
-            evaluate_cond(shell, $expr)?
-        };
-    }
-
-    macro_rules! parse_as_int {
-        ($expr:expr) => {
-            evaluate_cond_primary(shell, $expr)?.parse().unwrap_or(0) as i32
-        };
-    }
-
-    let result = match cond {
-        CondExpr::And(lhs, rhs) => eval_as_bool!(lhs) && eval_as_bool!(rhs),
-        CondExpr::Or(lhs, rhs) => eval_as_bool!(lhs) || eval_as_bool!(rhs),
-        CondExpr::StrEq(lhs, rhs) => {
-            let pat = expand_into_single_pattern_word(shell, unwrap_word!(rhs.as_ref()))?;
-            match_pattern_all(&pat, &eval_as_string!(lhs))
+            expanded.push((assign.name.clone(), value));
         }
-        CondExpr::StrNe(lhs, rhs) => {
-            let pat = expand_into_single_pattern_word(shell, unwrap_word!(rhs.as_ref()))?;
-            !match_pattern_all(&pat, &eval_as_string!(lhs))
-        }
-        CondExpr::Eq(lhs, rhs) => parse_as_int!(lhs) == parse_as_int!(rhs),
-        CondExpr::Ne(lhs, rhs) => parse_as_int!(lhs) != parse_as_int!(rhs),
-        CondExpr::Lt(lhs, rhs) => parse_as_int!(lhs) < parse_as_int!(rhs),
-        CondExpr::Le(lhs, rhs) => parse_as_int!(lhs) <= parse_as_int!(rhs),
-        CondExpr::Gt(lhs, rhs) => parse_as_int!(lhs) > parse_as_int!(rhs),
-        CondExpr::Ge(lhs, rhs) => parse_as_int!(lhs) >= parse_as_int!(rhs),
-        CondExpr::Word(_) => true,
-    };
 
-    Ok(result)
+        self.restore_vars(saved_vars);
+        Ok(expanded)
+    }
+
+    /// Runs a command without a command name: `a=1 b=2 >file`.
+    fn run_assignments(&mut self, assigns: &[Assign], redirects: &[Redirect]) -> Res {
+        // Redirections are performed first (POSIX 2.9.1), so that they
+        // apply to command substitutions: `x=$(cmd) 2>/dev/null`.
+        let Ok(undo) = self.apply_redirects(redirects, true) else {
+            self.status = 1;
+            return Ok(());
+        };
+
+        let result = self.assign_all(assigns);
+        self.restore_redirects(undo);
+        result?;
+
+        self.status = self.subst_status;
+        Ok(())
+    }
+
+    /// Expands and assigns one by one: `a=1 b=$a` sets `b` to 1.
+    fn assign_all(&mut self, assigns: &[Assign]) -> Res {
+        for assign in assigns {
+            let value = expand::expand_assignment(self, &assign.value)?;
+            if self.opts.xtrace {
+                self.trace(&[(assign.name.clone(), value.clone())], &[]);
+            }
+
+            if let Err(err) = self.set_var(&assign.name, value) {
+                io::error(err);
+                self.status = 2;
+                return Err(Unwind::Error);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Looks up and runs a command. `via_command` is set by the `command`
+    /// builtin, which skips functions and the special builtin semantics.
+    pub fn run_argv(
+        &mut self,
+        argv: &[Vec<u8>],
+        assigns: &[(String, Vec<u8>)],
+        redirects: &[Redirect],
+        via_command: bool,
+        in_place: bool,
+    ) -> Res {
+        let Ok(name) = str::from_utf8(&argv[0]) else {
+            return self.run_external(argv, assigns, redirects, in_place);
+        };
+
+        // Assigning to a read-only variable exits a non-interactive shell.
+        for (assign_name, _) in assigns {
+            if let Some(var) = self.vars.get(assign_name)
+                && var.readonly
+            {
+                io::error(format_args!(
+                    "{}: cannot change read-only variable",
+                    assign_name
+                ));
+                self.status = 2;
+                return Err(Unwind::Error);
+            }
+        }
+
+        if let Some(builtin) = builtins::find_special(name) {
+            if !via_command {
+                return self.run_special_builtin(builtin, argv, assigns, redirects);
+            }
+
+            // `command` suppresses the special properties: errors don't exit.
+            return match self.run_builtin(builtin, argv, assigns, redirects) {
+                Err(Unwind::Error) => Ok(()),
+                other => other,
+            };
+        }
+
+        if !via_command {
+            if let Some(body) = self.functions.get(name).cloned() {
+                return self.run_function(body, argv, assigns, redirects);
+            }
+        }
+
+        if let Some(builtin) = builtins::find_regular(name) {
+            return self.run_builtin(builtin, argv, assigns, redirects);
+        }
+
+        self.run_external(argv, assigns, redirects, in_place)
+    }
+
+    /// Special builtins: assignments persist and errors exit the shell.
+    fn run_special_builtin(
+        &mut self,
+        builtin: Builtin,
+        argv: &[Vec<u8>],
+        assigns: &[(String, Vec<u8>)],
+        redirects: &[Redirect],
+    ) -> Res {
+        let Ok(undo) = self.apply_redirects(redirects, true) else {
+            self.status = 1;
+            return Err(Unwind::Error);
+        };
+
+        for (name, value) in assigns {
+            if let Err(err) = self.set_var(name, value.clone()) {
+                io::error(err);
+                self.status = 2;
+                self.restore_redirects(undo);
+                return Err(Unwind::Error);
+            }
+
+            // `x=1 exec cmd` passes the variable to cmd.
+            if argv[0] == b"exec" && argv.len() > 1 {
+                self.export_var(name);
+            }
+        }
+
+        let result = builtin(self, argv);
+
+        // `exec` without a command makes its redirections permanent.
+        if builtins::command::is_bare_exec(argv) {
+            self.keep_redirects(undo);
+        } else {
+            self.restore_redirects(undo);
+        }
+
+        let status = result?;
+        self.status = status;
+        Ok(())
+    }
+
+    fn run_builtin(
+        &mut self,
+        builtin: Builtin,
+        argv: &[Vec<u8>],
+        assigns: &[(String, Vec<u8>)],
+        redirects: &[Redirect],
+    ) -> Res {
+        let Ok(undo) = self.apply_redirects(redirects, true) else {
+            self.status = 1;
+            return Ok(());
+        };
+
+        // Assignments are only visible to the builtin.
+        let mut saved_vars = Vec::new();
+        for (name, value) in assigns {
+            saved_vars.push((name.clone(), self.vars.get(name).cloned()));
+            if let Err(err) = self.set_var(name, value.clone()) {
+                io::error(err);
+            }
+
+            self.export_var(name);
+        }
+
+        let result = builtin(self, argv);
+
+        self.restore_vars(saved_vars);
+
+        // `command exec >file` is also permanent.
+        if builtins::command::is_bare_exec(argv) {
+            self.keep_redirects(undo);
+        } else {
+            self.restore_redirects(undo);
+        }
+
+        let status = result?;
+        self.status = status;
+        Ok(())
+    }
+
+    fn run_function(
+        &mut self,
+        body: Rc<Command>,
+        argv: &[Vec<u8>],
+        assigns: &[(String, Vec<u8>)],
+        redirects: &[Redirect],
+    ) -> Res {
+        let Ok(undo) = self.apply_redirects(redirects, true) else {
+            self.status = 1;
+            return Ok(());
+        };
+
+        // Assignments are local to the function call.
+        self.scopes.push(Vec::new());
+        for (name, value) in assigns {
+            self.make_local(name);
+            if let Err(err) = self.set_var(name, value.clone()) {
+                io::error(err);
+            }
+
+            self.export_var(name);
+        }
+
+        let saved_args = mem::replace(&mut self.args, argv[1..].to_vec());
+        let saved_loop_depth = mem::replace(&mut self.loop_depth, 0);
+        self.func_depth += 1;
+
+        let result = self.run_command(&body);
+
+        self.func_depth -= 1;
+        self.loop_depth = saved_loop_depth;
+        self.args = saved_args;
+        self.pop_scope();
+        self.restore_redirects(undo);
+
+        match result {
+            Err(Unwind::Return) => Ok(()),
+            other => other,
+        }
+    }
+
+    fn run_external(
+        &mut self,
+        argv: &[Vec<u8>],
+        assigns: &[(String, Vec<u8>)],
+        redirects: &[Redirect],
+        in_place: bool,
+    ) -> Res {
+        if in_place {
+            self.exec_child(argv, assigns, redirects);
+        }
+
+        self.remember_utility(&argv[0], assigns);
+        let mut launch = self.launch(true);
+        match self.fork_in_job(&mut launch)? {
+            Fork::Child => {
+                self.enter_subshell();
+                self.exec_child(argv, assigns, redirects);
+            }
+            Fork::Parent(pid) => {
+                let mut job = Job::new(&[pid], launch.pgid, String::new());
+                if self.is_job_control_active() {
+                    let text = format_command(assigns, argv);
+                    job.command = String::from_utf8_lossy(&text).into_owned();
+                }
+
+                self.wait_foreground(&launch, job)
+            }
+        }
+    }
+
+    /// Sets up a child process and `exec`s the command.
+    fn exec_child(
+        &mut self,
+        argv: &[Vec<u8>],
+        assigns: &[(String, Vec<u8>)],
+        redirects: &[Redirect],
+    ) -> ! {
+        if self.apply_redirects(redirects, false).is_err() {
+            unsafe { libc::_exit(1) }
+        }
+
+        for (name, value) in assigns {
+            let _ = self.set_var(name, value.clone());
+            self.export_var(name);
+        }
+
+        let status = self.exec_external(argv);
+        unsafe { libc::_exit(status) }
+    }
+
+    /// Prints a command for `set -x`.
+    fn trace(&mut self, assigns: &[(String, Vec<u8>)], argv: &[Vec<u8>]) {
+        // Do not trace command substitutions in PS4, which would never end.
+        self.opts.xtrace = false;
+        let mut line = self.expand_value("PS4");
+        self.opts.xtrace = true;
+        line.extend_from_slice(&format_command(assigns, argv));
+        line.push(b'\n');
+        io::write_all(2, &line);
+    }
+
+    /// Runs trap actions for signals that have arrived.
+    pub fn run_pending_traps(&mut self) -> Res {
+        let mut interrupted = false;
+        for sig in signal::take_pending() {
+            let Some(action) = self.traps.get(&sig).cloned() else {
+                // SIGINT is only caught without a trap by an interactive
+                // shell (elsewhere it has the default action), so it means
+                // Ctrl-C was pressed: stop the running command.
+                if sig == libc::SIGINT {
+                    interrupted = true;
+                }
+
+                continue;
+            };
+
+            // `$?` is preserved across a trap action.
+            let status = self.status;
+            let result = self.run_trap_action(action);
+            if let Err(Unwind::Exit) = result {
+                return result;
+            }
+
+            // `return` in a trap action returns from the running function.
+            if result == Err(Unwind::Return) && (self.func_depth > 0 || self.dot_depth > 0) {
+                return result;
+            }
+
+            self.status = status;
+        }
+
+        // Unwind loops, functions, `.`, and `eval` back to the prompt.
+        if interrupted {
+            self.status = 128 + libc::SIGINT;
+            return Err(Unwind::Interrupt);
+        }
+
+        Ok(())
+    }
+
+    /// Runs the EXIT trap (once).
+    pub fn run_exit_trap(&mut self) {
+        let Some(action) = self.traps.remove(&0) else {
+            return;
+        };
+
+        let status = self.status;
+        let result = self.run_trap_action(action);
+        if result != Err(Unwind::Exit) {
+            self.status = status;
+        }
+    }
+
+    /// Runs a trap action, where `exit` defaults to the status before it.
+    fn run_trap_action(&mut self, action: Vec<u8>) -> Res {
+        let saved = self.trap_status.replace(self.status);
+        let result = self.run_string(action);
+        self.trap_status = saved;
+        result
+    }
 }
 
-/// Runs commands.
-pub fn eval(
-    shell: &mut Shell,
-    ast: &Ast,
-    stdin: RawFd,
-    stdout: RawFd,
-    stderr: RawFd,
-) -> ExitStatus {
-    trace!("ast: {:#?}", ast);
-    run_terms(shell, &ast.terms, stdin, stdout, stderr)
+/// Formats an expanded command like `a=1 echo 'b c'`.
+fn format_command(assigns: &[(String, Vec<u8>)], argv: &[Vec<u8>]) -> Vec<u8> {
+    let mut words = Vec::new();
+    for (name, value) in assigns {
+        let mut word = name.as_bytes().to_vec();
+        word.push(b'=');
+        word.extend_from_slice(&builtins::quote_if_needed(value));
+        words.push(word);
+    }
+
+    for arg in argv {
+        words.push(builtins::quote_if_needed(arg));
+    }
+
+    words.join(&b' ')
 }
 
-#[test]
-fn test_expr() {
-    let mut shell = Shell::new(std::path::Path::new("/dev/null"));
-    assert_eq!(
-        evaluate_expr(
-            &mut shell,
-            &&Expr::Mul(BinaryExpr {
-                lhs: Box::new(Expr::Literal(2)),
-                rhs: Box::new(Expr::Add(BinaryExpr {
-                    lhs: Box::new(Expr::Literal(3)),
-                    rhs: Box::new(Expr::Literal(7)),
-                })),
-            })
-        ),
-        2 * (3 + 7)
-    );
+/// Returns true if the pipeline is a single compound command other than a
+/// subshell.
+fn is_compound(pipeline: &Pipeline) -> bool {
+    if pipeline.commands.len() != 1 {
+        return false;
+    }
 
-    shell.set("x", Value::String(3.to_string()), false);
-    assert_eq!(
-        evaluate_expr(
-            &mut shell,
-            &&Expr::Add(BinaryExpr {
-                lhs: Box::new(Expr::Literal(1)),
-                rhs: Box::new(Expr::Add(BinaryExpr {
-                    lhs: Box::new(Expr::Mul(BinaryExpr {
-                        lhs: Box::new(Expr::Literal(2)),
-                        rhs: Box::new(Expr::Parameter { name: "x".into() }),
-                    })),
-                    rhs: Box::new(Expr::Literal(4)),
-                })),
-            })
-        ),
-        1 + 2 * 3 + 4
-    );
+    match &pipeline.commands[0] {
+        Command::Compound(Compound::Subshell(_), ..) => false,
+        Command::Compound(..) => true,
+        _ => false,
+    }
 }
