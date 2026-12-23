@@ -8,12 +8,14 @@
 //! - `format`: prompt formats and rendering them.
 //! - `key`: decoding terminal input into key presses.
 //! - `render`: drawing the prompt and the line.
+//! - `highlight`: syntax highlighting of the line.
 //! - `mark`: semantic prompt marks for the terminal (OSC 133).
 //! - `menu`: a generic menu to pick an item from, drawn under the line.
 //! - `crate::complete`: Tab completion (the editor only applies its result).
 //! - `terminal`: raw mode and other low-level terminal access.
 mod buffer;
 pub mod format;
+mod highlight;
 mod key;
 mod mark;
 pub mod menu;
@@ -28,6 +30,8 @@ use crate::complete::Outcome;
 use crate::job::JobWatch;
 use crate::signal;
 use buffer::Buffer;
+use highlight::Highlighter;
+use highlight::Style;
 use key::Event;
 use key::Key;
 use key::KeyReader;
@@ -72,6 +76,8 @@ pub struct LineEditor {
     pub earlier: Vec<char>,
     /// The working directory reported to the terminal, if known.
     pub cwd: Option<Vec<u8>>,
+    /// Draw the line without colors (`NO_COLOR` is set).
+    pub no_color: bool,
     /// The input is pasted text: a tab is just a character.
     pasting: bool,
     /// The last line was read by the editor, so the terminal has the marks
@@ -109,10 +115,18 @@ impl LineEditor {
         let mut line = Line {
             prompt,
             continuation: !self.earlier.is_empty(),
+            earlier: self.earlier.clone(),
             buffer: Buffer::new(),
             menu: None,
             renderer: Renderer::new(),
+            highlighter: None,
         };
+
+        // Highlight the line unless colors are turned off.
+        if !self.no_color {
+            line.highlighter = Some(Highlighter::new(&self.completion));
+        }
+
         let columns = terminal::columns(OUTPUT_FD);
         crate::io::write_all(OUTPUT_FD, &render::fresh_line(columns));
         line.redraw();
@@ -296,17 +310,36 @@ struct Line<'a> {
     prompt: &'a [u8],
     /// The line continues a command (the prompt is PS2).
     continuation: bool,
+    /// The earlier lines of the command, with their newlines.
+    earlier: Vec<char>,
     buffer: Buffer,
     menu: Option<Menu>,
     renderer: Renderer,
+    /// None if the line is drawn without colors.
+    highlighter: Option<Highlighter>,
 }
 
 impl Line<'_> {
+    /// Returns the style of each character of the line, or nothing to draw
+    /// it plain.
+    fn styles(&mut self) -> Vec<Style> {
+        let Some(highlighter) = &mut self.highlighter else {
+            return Vec::new();
+        };
+
+        // Highlight the whole command, as a quote may be open since an earlier line.
+        let mut text = self.earlier.clone();
+        text.extend_from_slice(self.buffer.chars());
+        highlighter.styles(&text, self.earlier.len())
+    }
+
     fn redraw(&mut self) {
+        let styles = self.styles();
         let view = View {
             prompt: self.prompt,
             continuation: self.continuation,
             text: self.buffer.chars(),
+            styles: &styles,
             columns: terminal::columns(OUTPUT_FD),
         };
 
@@ -321,10 +354,12 @@ impl Line<'_> {
 
     /// Draws the line without the menu, and moves to the next row.
     fn finish(&mut self, suffix: &[u8]) {
+        let styles = self.styles();
         let view = View {
             prompt: self.prompt,
             continuation: self.continuation,
             text: self.buffer.chars(),
+            styles: &styles,
             columns: terminal::columns(OUTPUT_FD),
         };
 

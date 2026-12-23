@@ -492,3 +492,32 @@ describe("completion", () => {
         expect(await submit(session, "ech\tdone")).toContain("done\n");
     });
 });
+
+describe("syntax highlighting", () => {
+    test("colors commands, strings, variables and operators", async () => {
+        await using session = await startSession({ NO_COLOR: "" });
+        session.type("echo 'a' $HOME | cat\r");
+        await session.waitFor(
+            "\x1b[0;32mecho\x1b[0m \x1b[0;33m'a'\x1b[0m \x1b[0;36m$HOME\x1b[0m \x1b[0;35m|\x1b[0m \x1b[0;32mcat\x1b[0m\r",
+        );
+    });
+
+    test("a missing command is red", async () => {
+        await using session = await startSession({ NO_COLOR: "" });
+        session.type("no-such-command-x\r");
+        await session.waitFor("\x1b[0;31mno-such-command-x\x1b[0m\r");
+    });
+
+    test("a function defined earlier is found", async () => {
+        await using session = await startSession({ NO_COLOR: "" });
+        session.type("my_func_y() { :; }\r");
+        await session.waitFor(PROMPT);
+        session.type("my_func_y\r");
+        await session.waitFor("\x1b[0;32mmy_func_y\x1b[0m\r");
+    });
+
+    test("NO_COLOR draws the line plain", async () => {
+        await using session = await startSession();
+        expect(await session.command("echo plain")).toContain("plain\n");
+    });
+});

@@ -24,6 +24,8 @@ export class Session {
                 HOME: this.dir.path,
                 LANG: "C",
                 PS1: PROMPT,
+                // Draw the line plain so that tests can match it as typed.
+                NO_COLOR: "1",
                 ...env,
             },
             terminal: {

@@ -1,4 +1,5 @@
-//! The command line being edited, understood well enough for completion.
+//! The command line being edited, understood well enough for completion
+//! and syntax highlighting.
 //!
 //! This is not the shell's `crate::lexer` and `crate::parser`, and builds
 //! no AST. It parses the half-typed text in the line editor: it never fails
@@ -91,6 +92,10 @@ pub struct TokenVec(Vec<Token>);
 impl TokenVec {
     pub fn parse(line: &[char]) -> TokenVec {
         Parser::new(line).parse()
+    }
+
+    pub fn tokens(&self) -> &[Token] {
+        &self.0
     }
 
     pub fn last(&self) -> Option<&Token> {

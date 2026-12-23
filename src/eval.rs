@@ -210,6 +210,8 @@ impl Shell {
 
         let ps2 = self.expand_value("PS2");
         let completion_env = self.completion_env();
+        // https://no-color.org: an empty value does not count.
+        let no_color = !self.get_var("NO_COLOR").unwrap_or_default().is_empty();
         let mut cwd = None;
         if let Some(pwd) = self.get_var("PWD") {
             cwd = Some(pwd.to_vec());
@@ -220,6 +222,7 @@ impl Shell {
             prompt.first = true;
             prompt.editor.completion = completion_env;
             prompt.editor.cwd = cwd;
+            prompt.editor.no_color = no_color;
             prompt.editor.earlier.clear();
             prompt.editor.watches = Vec::new();
             if self.opts.notify {

@@ -133,7 +133,7 @@ impl Shell {
         } else if name.contains(&b'/') {
             vec![name.clone()]
         } else {
-            self.path_candidates(name)
+            path_candidates(self.search_path(), name)
         };
 
         let mut error = libc::ENOENT;
@@ -170,40 +170,49 @@ impl Shell {
 
     /// Finds a command in PATH. Returns its path.
     pub fn find_in_path(&self, name: &[u8]) -> Option<Vec<u8>> {
-        for candidate in self.path_candidates(name) {
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-
-        None
+        find_in_path(self.search_path(), name)
     }
 
-    /// Returns `dir/name` for each directory in PATH.
-    fn path_candidates(&self, name: &[u8]) -> Vec<Vec<u8>> {
-        let path = match &self.path_override {
+    /// Returns the directories to search commands in.
+    fn search_path(&self) -> &[u8] {
+        match &self.path_override {
             Some(path) => path.as_slice(),
             None => match self.get_var("PATH") {
                 Some(path) => path,
                 None => crate::shell::DEFAULT_PATH,
             },
-        };
+        }
+    }
+}
 
-        let mut candidates = Vec::new();
-        for dir in io::split(path, b':') {
-            // An empty entry means the current directory.
-            let mut candidate = dir.to_vec();
-            if candidate.is_empty() {
-                candidate.push(b'.');
-            }
+/// Finds an executable `name` in the directories of `path` (a PATH value).
+/// Returns its path.
+pub fn find_in_path(path: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    for candidate in path_candidates(path, name) {
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
 
-            candidate.push(b'/');
-            candidate.extend_from_slice(name);
-            candidates.push(candidate);
+    None
+}
+
+/// Returns `dir/name` for each directory in `path` (a PATH value).
+fn path_candidates(path: &[u8], name: &[u8]) -> Vec<Vec<u8>> {
+    let mut candidates = Vec::new();
+    for dir in io::split(path, b':') {
+        // An empty entry means the current directory.
+        let mut candidate = dir.to_vec();
+        if candidate.is_empty() {
+            candidate.push(b'.');
         }
 
-        candidates
+        candidate.push(b'/');
+        candidate.extend_from_slice(name);
+        candidates.push(candidate);
     }
+
+    candidates
 }
 
 /// Calls execve(2). Returns errno on failure.

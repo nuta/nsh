@@ -1,11 +1,11 @@
 //! Draws the prompt and the line being edited.
 //!
 //! Every update redraws everything from the start of the prompt. The text
-//! of the line is emitted in `push_text`, which is where syntax
-//! highlighting will go.
+//! of the line is drawn in the styles from `super::highlight`.
 use std::iter::Peekable;
 use std::str;
 
+use super::highlight::Style;
 use super::mark;
 
 /// A position on the screen, relative to the start of the prompt.
@@ -81,6 +81,8 @@ pub struct View<'a> {
     /// The line continues a command (the prompt is PS2).
     pub continuation: bool,
     pub text: &'a [char],
+    /// The style of each character of `text`, or empty to draw it plain.
+    pub styles: &'a [Style],
     pub columns: usize,
 }
 
@@ -213,6 +215,7 @@ impl Renderer {
 
         // Print the line, remembering where the cursor belongs.
         let mut cursor_pos = pos;
+        let mut current = Style::Plain;
         for (i, c) in view.text.iter().enumerate() {
             let width = pos.text_width(*c);
             if i == cursor {
@@ -220,8 +223,19 @@ impl Renderer {
                 cursor_pos.settle(width);
             }
 
+            // Switch the style only where it changes.
+            let style = view.styles.get(i).copied().unwrap_or(Style::Plain);
+            if style != current {
+                out.extend_from_slice(style.sgr());
+                current = style;
+            }
+
             Self::push_text(out, *c, width);
             pos.advance(width);
+        }
+
+        if current != Style::Plain {
+            out.extend_from_slice(Style::Plain.sgr());
         }
 
         if cursor >= view.text.len() {
@@ -299,6 +313,7 @@ mod tests {
             prompt,
             continuation: false,
             text,
+            styles: &[],
             columns,
         }
     }
@@ -378,6 +393,23 @@ mod tests {
         let out = r.draw(&view(b"$ ", &chars("a\tb"), 80), 3, &[]);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("\\a     b\r\x1b[9C"), "{:?}", text);
+    }
+
+    #[test]
+    fn styles_change_only_where_they_differ() {
+        let mut r = Renderer::new();
+        let text = chars("ls a");
+        let mut view = view(b"$ ", &text, 80);
+        let styles = [Style::Command, Style::Command, Style::Plain, Style::Plain];
+        view.styles = &styles;
+        let out = String::from_utf8(r.draw(&view, 4, &[])).unwrap();
+        assert!(out.contains("\x1b\\\x1b[0;32mls\x1b[0m a\r"), "{:?}", out);
+
+        // The style is reset after the line.
+        let styles = [Style::Plain, Style::Plain, Style::Plain, Style::Missing];
+        view.styles = &styles;
+        let out = String::from_utf8(r.draw(&view, 4, &[])).unwrap();
+        assert!(out.contains("ls \x1b[0;31ma\x1b[0m\r"), "{:?}", out);
     }
 
     #[test]
