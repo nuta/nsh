@@ -5,7 +5,7 @@
 //! independently:
 //!
 //! - `buffer`: the text being edited and the cursor.
-//! - `format`: prompt formats (`Vec<Span>`) and rendering them.
+//! - `format`: prompt formats and rendering them.
 //! - `key`: decoding terminal input into key presses.
 //! - `render`: drawing the prompt and the line.
 //! - `menu`: a generic menu to pick an item from, drawn under the line.
@@ -28,6 +28,7 @@ use crate::signal;
 use buffer::Buffer;
 use key::Event;
 use key::Key;
+use key::KeyReader;
 use menu::Menu;
 use menu::Step;
 use render::Renderer;
@@ -83,7 +84,8 @@ impl LineEditor {
         };
 
         // A paste may span lines, but a command may have read the rest of it.
-        if !terminal::wait_readable(fd, 0) {
+        let keys = KeyReader::new(fd);
+        if !keys.wait(0) {
             self.pasting = false;
         }
 
@@ -97,7 +99,7 @@ impl LineEditor {
         crate::io::write_all(OUTPUT_FD, &render::fresh_line(columns));
         line.redraw();
         loop {
-            let event = self.wait_event(fd, &mut line);
+            let event = self.wait_event(&keys, &mut line);
             let key = match event {
                 Event::Key(key) => key,
                 Event::Eof => {
@@ -126,7 +128,7 @@ impl LineEditor {
             }
 
             // While pasting, draw only after the last character.
-            if !terminal::wait_readable(fd, 0) {
+            if !keys.wait(0) {
                 line.redraw();
             }
         }
@@ -142,8 +144,8 @@ impl LineEditor {
     }
 
     /// Waits for a key press, reporting jobs that finish meanwhile.
-    fn wait_event(&mut self, fd: i32, line: &mut Line) -> Event {
-        while !self.watches.is_empty() && !terminal::wait_readable(fd, JOB_POLL_MS) {
+    fn wait_event(&mut self, keys: &KeyReader, line: &mut Line) -> Event {
+        while !self.watches.is_empty() && !keys.wait(JOB_POLL_MS) {
             if signal::take(libc::SIGINT) {
                 return Event::Interrupt;
             }
@@ -167,7 +169,7 @@ impl LineEditor {
             }
         }
 
-        key::read_key(fd)
+        keys.read()
     }
 
     fn handle_key(&mut self, key: Key, line: &mut Line) -> Action {

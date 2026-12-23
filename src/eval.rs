@@ -197,7 +197,7 @@ impl Shell {
                     cwd: self.get_var("PWD").unwrap_or_default(),
                     home: self.get_var("HOME"),
                 };
-                format::render(&format::default_format(), &context)
+                format::Format::default().render(&context)
             }
         };
 

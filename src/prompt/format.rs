@@ -1,7 +1,7 @@
 //! Prompt formats: a prompt is a list of spans rendered into bytes.
 //!
-//! The format is hard-coded for now (`default_format`). A PS1 parser can
-//! produce the same `Vec<Span>` later.
+//! The format is hard-coded for now (`Format::default`). A PS1 parser can
+//! produce the same `Format` later.
 
 /// A piece of a prompt format.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,56 +35,66 @@ pub struct Context<'a> {
     pub home: Option<&'a [u8]>,
 }
 
-/// The built-in prompt used when PS1 is not set: `{cyan}{cwd}{reset} $ `.
-pub fn default_format() -> Vec<Span> {
-    vec![
-        Span::Color(Color::Cyan),
-        Span::Cwd,
-        Span::Reset,
-        Span::Text(b" $ ".to_vec()),
-    ]
-}
-
-/// Renders a prompt format into bytes.
-pub fn render(spans: &[Span], context: &Context) -> Vec<u8> {
-    let mut out = Vec::new();
-    for span in spans {
-        match span {
-            Span::Text(text) => out.extend_from_slice(text),
-            Span::Color(color) => out.extend_from_slice(color.escape()),
-            Span::Reset => out.extend_from_slice(b"\x1b[0m"),
-            Span::Cwd => push_cwd(&mut out, context),
+impl Context<'_> {
+    /// Appends the current directory, showing HOME as `~`.
+    fn push_cwd(&self, out: &mut Vec<u8>) {
+        match self.cwd_in_home() {
+            Some(rest) => {
+                out.push(b'~');
+                out.extend_from_slice(rest);
+            }
+            None => out.extend_from_slice(self.cwd),
         }
     }
 
-    out
-}
-
-/// Appends the current directory, showing HOME as `~`.
-fn push_cwd(out: &mut Vec<u8>, context: &Context) {
-    match home_relative(context.cwd, context.home) {
-        Some(rest) => {
-            out.push(b'~');
-            out.extend_from_slice(rest);
+    /// Returns the rest of the current directory after HOME if it is inside
+    /// HOME.
+    fn cwd_in_home(&self) -> Option<&[u8]> {
+        let home = self.home?;
+        if home.is_empty() || home == b"/" || !self.cwd.starts_with(home) {
+            return None;
         }
-        None => out.extend_from_slice(context.cwd),
+
+        // `/home/user2` is not inside `/home/user`.
+        let rest = &self.cwd[home.len()..];
+        if !rest.is_empty() && rest[0] != b'/' {
+            return None;
+        }
+
+        Some(rest)
     }
 }
 
-/// Returns the rest of `path` after `home` if `path` is inside `home`.
-fn home_relative<'a>(path: &'a [u8], home: Option<&[u8]>) -> Option<&'a [u8]> {
-    let home = home?;
-    if home.is_empty() || home == b"/" || !path.starts_with(home) {
-        return None;
-    }
+/// A prompt format.
+pub struct Format(Vec<Span>);
 
-    // `/home/user2` is not inside `/home/user`.
-    let rest = &path[home.len()..];
-    if !rest.is_empty() && rest[0] != b'/' {
-        return None;
+impl Default for Format {
+    /// The built-in prompt used when PS1 is not set: `{cyan}{cwd}{reset} $ `.
+    fn default() -> Format {
+        Format(vec![
+            Span::Color(Color::Cyan),
+            Span::Cwd,
+            Span::Reset,
+            Span::Text(b" $ ".to_vec()),
+        ])
     }
+}
 
-    Some(rest)
+impl Format {
+    /// Renders the prompt into bytes.
+    pub fn render(&self, context: &Context) -> Vec<u8> {
+        let mut out = Vec::new();
+        for span in &self.0 {
+            match span {
+                Span::Text(text) => out.extend_from_slice(text),
+                Span::Color(color) => out.extend_from_slice(color.escape()),
+                Span::Reset => out.extend_from_slice(b"\x1b[0m"),
+                Span::Cwd => context.push_cwd(&mut out),
+            }
+        }
+
+        out
+    }
 }
 
 #[cfg(test)]
@@ -92,7 +102,7 @@ mod tests {
     use super::*;
 
     fn render_default(cwd: &[u8], home: Option<&[u8]>) -> Vec<u8> {
-        render(&default_format(), &Context { cwd, home })
+        Format::default().render(&Context { cwd, home })
     }
 
     #[test]
@@ -112,15 +122,15 @@ mod tests {
 
     #[test]
     fn spans_render_in_order() {
-        let spans = vec![
+        let format = Format(vec![
             Span::Text(b"[".to_vec()),
             Span::Cwd,
             Span::Text(b"]> ".to_vec()),
-        ];
+        ]);
         let context = Context {
             cwd: b"/tmp",
             home: None,
         };
-        assert_eq!(render(&spans, &context), b"[/tmp]> ");
+        assert_eq!(format.render(&context), b"[/tmp]> ");
     }
 }
