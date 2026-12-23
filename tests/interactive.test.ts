@@ -142,6 +142,13 @@ describe("semantic prompt marks", () => {
         expect(prompt).toEndWith("\x1b]133;A;cl=line;redraw=0\x1b\\" + PROMPT + "\x1b]133;B\x1b\\");
     });
 
+    test("report the working directory before each prompt", async () => {
+        await using session = await startSession();
+        session.type("mkdir 'a b' && cd 'a b'\r");
+        const output = await session.waitFor("/a%20b\x1b\\");
+        expect(output).toMatch(/\x1b\]7;file:\/\/[^/]*\/[^\x1b]*\/a%20b\x1b\\$/);
+    });
+
     test("mark continuation lines as secondary prompts", async () => {
         await using session = await startSession();
         session.type("if true\r");

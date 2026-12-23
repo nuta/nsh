@@ -70,6 +70,8 @@ pub struct LineEditor {
     pub completion: complete::Env,
     /// The earlier lines of the command being typed, with their newlines.
     pub earlier: Vec<char>,
+    /// The working directory reported to the terminal, if known.
+    pub cwd: Option<Vec<u8>>,
     /// The input is pasted text: a tab is just a character.
     pasting: bool,
     /// The last line was read by the editor, so the terminal has the marks
@@ -92,6 +94,11 @@ impl LineEditor {
         };
 
         self.marked = true;
+
+        // Report the working directory once per command.
+        if self.earlier.is_empty() {
+            self.report_cwd();
+        }
 
         // A paste may span lines, but a command may have read the rest of it.
         let keys = KeyReader::new(fd);
@@ -152,6 +159,22 @@ impl LineEditor {
         let mut bytes = line.buffer.to_bytes();
         bytes.push(b'\n');
         ReadLine::Line(bytes)
+    }
+
+    /// Tells the terminal the working directory.
+    fn report_cwd(&self) {
+        use std::os::unix::ffi::OsStringExt;
+
+        let Some(cwd) = &self.cwd else {
+            return;
+        };
+
+        let host = match nix::unistd::gethostname() {
+            Ok(host) => host.into_vec(),
+            Err(_) => Vec::new(),
+        };
+
+        crate::io::write_all(OUTPUT_FD, &mark::working_directory(&host, cwd));
     }
 
     /// Tells the terminal that the command just read starts running.

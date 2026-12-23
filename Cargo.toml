@@ -12,7 +12,7 @@ repository = "https://github.com/nuta/nsh"
 
 [dependencies]
 libc = "0.2"
-nix = { version = "0.31", features = ["fs", "process", "signal", "term", "user", "resource"] }
+nix = { version = "0.31", features = ["fs", "process", "signal", "term", "user", "resource", "hostname"] }
 unicode-width = "0.2.3"
 
 [profile.release]

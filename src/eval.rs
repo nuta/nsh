@@ -210,11 +210,16 @@ impl Shell {
 
         let ps2 = self.expand_value("PS2");
         let completion_env = self.completion_env();
+        let mut cwd = None;
+        if let Some(pwd) = self.get_var("PWD") {
+            cwd = Some(pwd.to_vec());
+        }
         if let Some(prompt) = &mut lexer.prompt {
             prompt.ps1 = ps1;
             prompt.ps2 = ps2;
             prompt.first = true;
             prompt.editor.completion = completion_env;
+            prompt.editor.cwd = cwd;
             prompt.editor.earlier.clear();
             prompt.editor.watches = Vec::new();
             if self.opts.notify {
