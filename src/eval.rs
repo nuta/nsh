@@ -15,6 +15,7 @@ use crate::ast::Redirect;
 use crate::ast::SimpleCommand;
 use crate::builtins;
 use crate::builtins::Builtin;
+use crate::complete;
 use crate::expand;
 use crate::io;
 use crate::job::Job;
@@ -26,6 +27,7 @@ use crate::pattern;
 use crate::process;
 use crate::prompt::format;
 use crate::process::Fork;
+use crate::shell::DEFAULT_PATH;
 use crate::shell::Res;
 use crate::shell::Shell;
 use crate::shell::Unwind;
@@ -200,15 +202,45 @@ impl Shell {
         };
 
         let ps2 = self.expand_value("PS2");
+        let completion_env = self.completion_env();
         if let Some(prompt) = &mut lexer.prompt {
             prompt.ps1 = ps1;
             prompt.ps2 = ps2;
             prompt.first = true;
+            prompt.editor.completion = completion_env;
+            prompt.editor.earlier.clear();
             prompt.editor.watches = Vec::new();
             if self.opts.notify {
                 prompt.editor.watches = self.watch_jobs();
             }
         }
+    }
+
+    /// Copies the state Tab completion needs.
+    fn completion_env(&self) -> complete::Env {
+        let mut env = complete::Env::default();
+        if let Some(home) = self.get_var("HOME") {
+            env.home = Some(home.to_vec());
+        }
+
+        // Search the same directories as when running a command.
+        let path = self.get_var("PATH").unwrap_or(DEFAULT_PATH);
+        env.path = path.to_vec();
+        env.builtins = builtins::names();
+
+        for name in self.functions.keys() {
+            env.functions.push(name.clone());
+        }
+
+        for name in self.aliases.keys() {
+            env.aliases.push(name.clone());
+        }
+
+        for name in self.vars.keys() {
+            env.vars.push(name.clone());
+        }
+
+        env
     }
 
     /// Returns the value of a variable after parameter expansion (prompts and

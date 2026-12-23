@@ -316,7 +316,7 @@ impl Shell {
         // Keep PWD only if it's correct.
         let mut pwd_ok = false;
         if let Some(pwd) = self.get_var("PWD") {
-            pwd_ok = crate::builtins::cd::is_same_dir(pwd, b".");
+            pwd_ok = crate::process::is_same_dir(pwd, b".");
         }
 
         if !pwd_ok {

@@ -14,15 +14,22 @@ pub enum Key {
     Ctrl(char),
     Enter,
     Tab,
+    /// Shift-Tab.
+    BackTab,
     Escape,
     Backspace,
     Delete,
     Left,
     Right,
+    Up,
+    Down,
     Home,
     End,
     WordLeft,
     WordRight,
+    /// The terminal starts sending pasted text.
+    PasteStart,
+    PasteEnd,
     Unknown,
 }
 
@@ -140,12 +147,17 @@ fn csi_key(params: &str, final_byte: u8) -> Key {
         b'C' => Key::Right,
         b'D' if word => Key::WordLeft,
         b'D' => Key::Left,
+        b'A' => Key::Up,
+        b'B' => Key::Down,
+        b'Z' => Key::BackTab,
         b'H' => Key::Home,
         b'F' => Key::End,
         b'~' => match first {
             "1" | "7" => Key::Home,
             "3" => Key::Delete,
             "4" | "8" => Key::End,
+            "200" => Key::PasteStart,
+            "201" => Key::PasteEnd,
             _ => Key::Unknown,
         },
         _ => Key::Unknown,
@@ -163,6 +175,13 @@ mod tests {
     }
 
     #[test]
+    fn up_down_and_back_tab() {
+        assert_eq!(csi_key("", b'A'), Key::Up);
+        assert_eq!(csi_key("", b'B'), Key::Down);
+        assert_eq!(csi_key("", b'Z'), Key::BackTab);
+    }
+
+    #[test]
     fn modified_arrows() {
         assert_eq!(csi_key("1;5", b'C'), Key::WordRight);
         assert_eq!(csi_key("1;3", b'D'), Key::WordLeft);
@@ -174,6 +193,8 @@ mod tests {
         assert_eq!(csi_key("3", b'~'), Key::Delete);
         assert_eq!(csi_key("1", b'~'), Key::Home);
         assert_eq!(csi_key("4", b'~'), Key::End);
-        assert_eq!(csi_key("200", b'~'), Key::Unknown);
+        assert_eq!(csi_key("200", b'~'), Key::PasteStart);
+        assert_eq!(csi_key("201", b'~'), Key::PasteEnd);
+        assert_eq!(csi_key("99", b'~'), Key::Unknown);
     }
 }

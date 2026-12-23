@@ -40,6 +40,16 @@ impl Buffer {
         self.cursor += 1;
     }
 
+    /// Replaces the text from `start` to the cursor, leaving the cursor
+    /// after the new text.
+    pub fn replace_to_cursor(&mut self, start: usize, text: &str) {
+        let start = start.min(self.cursor);
+        let new: Vec<char> = text.chars().collect();
+        let len = new.len();
+        self.chars.splice(start..self.cursor, new);
+        self.cursor = start + len;
+    }
+
     /// Deletes the character before the cursor.
     pub fn backspace(&mut self) {
         if self.cursor > 0 {
@@ -169,6 +179,19 @@ mod tests {
         assert_eq!(text(&b), "a");
         b.delete();
         assert_eq!(text(&b), "a");
+    }
+
+    #[test]
+    fn replace_to_cursor() {
+        let mut b = buffer("ls fo bar", 5);
+        b.replace_to_cursor(3, "foo ");
+        assert_eq!(text(&b), "ls foo  bar");
+        assert_eq!(b.cursor(), 7);
+
+        let mut b = buffer("ls", 2);
+        b.replace_to_cursor(2, "あ");
+        assert_eq!(text(&b), "lsあ");
+        assert_eq!(b.cursor(), 3);
     }
 
     #[test]

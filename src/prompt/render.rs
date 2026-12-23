@@ -6,7 +6,6 @@
 use std::iter::Peekable;
 use std::str;
 
-
 /// A position on the screen, relative to the start of the prompt.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Pos {
@@ -16,6 +15,14 @@ struct Pos {
 }
 
 impl Pos {
+    fn new(columns: usize) -> Pos {
+        Pos {
+            row: 0,
+            col: 0,
+            columns,
+        }
+    }
+
     /// Wraps to the next row if a character of `width` does not fit.
     fn settle(&mut self, width: usize) {
         if self.col + width > self.columns {
@@ -33,6 +40,59 @@ impl Pos {
         self.row += 1;
         self.col = 0;
     }
+
+    /// Returns how many columns `c` of the line occupies here. A tab goes to
+    /// the next tab stop, but not beyond the end of the row.
+    fn text_width(&self, c: char) -> usize {
+        if c != '\t' {
+            return char_width(c);
+        }
+
+        let col = if self.col == self.columns { 0 } else { self.col };
+        (8 - col % 8).min(self.columns - col)
+    }
+
+    /// Moves past the prompt. The prompt may contain escape sequences
+    /// (colors, etc.) which take no space.
+    fn advance_prompt(&mut self, prompt: &[u8]) {
+        let text = String::from_utf8_lossy(prompt);
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\n' => self.newline(),
+                '\r' => self.col = 0,
+                '\t' => {
+                    let width = 8 - self.col % 8;
+                    self.advance(width);
+                }
+                '\x1b' => skip_escape(&mut chars),
+                c if c.is_control() => {}
+                c => self.advance(char_width(c)),
+            }
+        }
+    }
+}
+
+/// What to draw: the prompt and the line, on a screen `columns` wide.
+pub struct View<'a> {
+    pub prompt: &'a [u8],
+    pub text: &'a [char],
+    pub columns: usize,
+}
+
+impl View<'_> {
+    /// Returns how many rows the prompt and the line occupy.
+    pub fn rows(&self) -> usize {
+        let mut pos = Pos::new(self.columns);
+        pos.advance_prompt(self.prompt);
+        for c in self.text {
+            pos.advance(pos.text_width(*c));
+        }
+
+        // The cursor needs a place after the last character.
+        pos.settle(1);
+        pos.row + 1
+    }
 }
 
 /// Returns how many columns `c` occupies (zero for combining marks).
@@ -40,26 +100,6 @@ fn char_width(c: char) -> usize {
     use unicode_width::UnicodeWidthChar;
 
     c.width().unwrap_or(0)
-}
-
-/// Moves `pos` past the prompt. The prompt may contain escape sequences
-/// (colors, etc.) which take no space.
-fn advance_prompt(pos: &mut Pos, prompt: &[u8]) {
-    let text = String::from_utf8_lossy(prompt);
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\n' => pos.newline(),
-            '\r' => pos.col = 0,
-            '\t' => {
-                let width = 8 - pos.col % 8;
-                pos.advance(width);
-            }
-            '\x1b' => skip_escape(&mut chars),
-            c if c.is_control() => {}
-            c => pos.advance(char_width(c)),
-        }
-    }
 }
 
 /// Skips the rest of an escape sequence (after ESC).
@@ -138,25 +178,21 @@ impl Renderer {
 
     /// Returns the bytes which redraw the prompt and the line, and leave
     /// the terminal cursor at `cursor`. The cursor is hidden while drawing.
-    pub fn draw(&mut self, prompt: &[u8], text: &[char], cursor: usize, columns: usize) -> Vec<u8> {
+    ///
+    /// `below` is drawn on the rows under the line. Each must fit in one
+    /// row. They are erased by the next draw.
+    pub fn draw(&mut self, view: &View, cursor: usize, below: &[String]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(BEGIN_SYNC);
         out.extend_from_slice(HIDE_CURSOR);
-        self.draw_into(&mut out, prompt, text, cursor, columns);
+        self.draw_into(&mut out, view, cursor, below);
         out.extend_from_slice(SHOW_CURSOR);
         out.extend_from_slice(END_SYNC);
         out
     }
 
     /// Appends the bytes which redraw the prompt and the line to `out`.
-    fn draw_into(
-        &mut self,
-        out: &mut Vec<u8>,
-        prompt: &[u8],
-        text: &[char],
-        cursor: usize,
-        columns: usize,
-    ) {
+    fn draw_into(&mut self, out: &mut Vec<u8>, view: &View, cursor: usize, below: &[String]) {
         // Go back to the start of the prompt and erase everything below.
         if self.row > 0 {
             out.extend_from_slice(format!("\x1b[{}A", self.row).as_bytes());
@@ -164,28 +200,24 @@ impl Renderer {
 
         out.extend_from_slice(b"\r\x1b[J");
 
-        out.extend_from_slice(prompt);
-        let mut pos = Pos {
-            row: 0,
-            col: 0,
-            columns,
-        };
-        advance_prompt(&mut pos, prompt);
+        out.extend_from_slice(view.prompt);
+        let mut pos = Pos::new(view.columns);
+        pos.advance_prompt(view.prompt);
 
         // Print the line, remembering where the cursor belongs.
         let mut cursor_pos = pos;
-        for (i, c) in text.iter().enumerate() {
-            let width = char_width(*c);
+        for (i, c) in view.text.iter().enumerate() {
+            let width = pos.text_width(*c);
             if i == cursor {
                 cursor_pos = pos;
                 cursor_pos.settle(width);
             }
 
-            Self::push_text(out, *c);
+            Self::push_text(out, *c, width);
             pos.advance(width);
         }
 
-        if cursor >= text.len() {
+        if cursor >= view.text.len() {
             cursor_pos = pos;
             cursor_pos.settle(1);
         }
@@ -197,8 +229,16 @@ impl Renderer {
             pos.newline();
         }
 
-        // Move the cursor from the end of the line to where it belongs.
-        let up = pos.row - cursor_pos.row;
+        // Draw the rows under the line.
+        let mut last_row = pos.row;
+        for row in below {
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(row.as_bytes());
+            last_row += 1;
+        }
+
+        // Move the cursor from the end to where it belongs.
+        let up = last_row - cursor_pos.row;
         if up > 0 {
             out.extend_from_slice(format!("\x1b[{}A", up).as_bytes());
         }
@@ -213,17 +253,11 @@ impl Renderer {
 
     /// Returns the bytes which finish the line: the cursor goes to the end
     /// of the line, followed by `suffix` and a newline.
-    pub fn finish(
-        &mut self,
-        prompt: &[u8],
-        text: &[char],
-        suffix: &[u8],
-        columns: usize,
-    ) -> Vec<u8> {
+    pub fn finish(&mut self, view: &View, suffix: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(BEGIN_SYNC);
         out.extend_from_slice(HIDE_CURSOR);
-        self.draw_into(&mut out, prompt, text, text.len(), columns);
+        self.draw_into(&mut out, view, view.text.len(), &[]);
         out.extend_from_slice(suffix);
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(SHOW_CURSOR);
@@ -232,8 +266,14 @@ impl Renderer {
         out
     }
 
-    /// Emits one character of the line.
-    fn push_text(out: &mut Vec<u8>, c: char) {
+    /// Emits one character of the line, which is `width` columns wide.
+    fn push_text(out: &mut Vec<u8>, c: char, width: usize) {
+        // Draw a tab as spaces, which wrap like other characters.
+        if c == '\t' {
+            out.resize(out.len() + width, b' ');
+            return;
+        }
+
         let mut buf = [0u8; 4];
         out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
     }
@@ -247,6 +287,10 @@ mod tests {
         text.chars().collect()
     }
 
+    fn view<'a>(prompt: &'a [u8], text: &'a [char], columns: usize) -> View<'a> {
+        View { prompt, text, columns }
+    }
+
     #[test]
     fn fresh_line_fills_a_row() {
         assert_eq!(fresh_line(4), b"\x1b[7m%\x1b[0m   \r");
@@ -255,7 +299,7 @@ mod tests {
     #[test]
     fn simple_line() {
         let mut r = Renderer::new();
-        let out = r.draw(b"$ ", &chars("ab"), 1, 80);
+        let out = r.draw(&view(b"$ ", &chars("ab"), 80), 1, &[]);
         assert_eq!(
             out,
             b"\x1b[?2026h\x1b[?25l\r\x1b[J$ ab\r\x1b[3C\x1b[?25h\x1b[?2026l"
@@ -265,20 +309,12 @@ mod tests {
 
     #[test]
     fn prompt_escapes_have_no_width() {
-        let mut pos = Pos {
-            row: 0,
-            col: 0,
-            columns: 80,
-        };
-        advance_prompt(&mut pos, b"\x1b[1;32mok\x1b[0m> ");
+        let mut pos = Pos::new(80);
+        pos.advance_prompt(b"\x1b[1;32mok\x1b[0m> ");
         assert_eq!((pos.row, pos.col), (0, 4));
 
-        let mut pos = Pos {
-            row: 0,
-            col: 0,
-            columns: 80,
-        };
-        advance_prompt(&mut pos, b"\x1b]0;title\x07abc\nd> ");
+        let mut pos = Pos::new(80);
+        pos.advance_prompt(b"\x1b]0;title\x07abc\nd> ");
         assert_eq!((pos.row, pos.col), (1, 3));
     }
 
@@ -286,7 +322,7 @@ mod tests {
     fn wraps_at_the_last_column() {
         let mut r = Renderer::new();
         // 2 + 8 characters fill a 10-column terminal exactly.
-        let out = r.draw(b"$ ", &chars("12345678"), 8, 10);
+        let out = r.draw(&view(b"$ ", &chars("12345678"), 10), 8, &[]);
         assert_eq!(
             out,
             b"\x1b[?2026h\x1b[?25l\r\x1b[J$ 12345678 \r\r\x1b[?25h\x1b[?2026l"
@@ -294,7 +330,7 @@ mod tests {
         assert_eq!(r.row, 1);
 
         // The next draw starts by going up one row.
-        let out = r.draw(b"$ ", &chars("123456789"), 9, 10);
+        let out = r.draw(&view(b"$ ", &chars("123456789"), 10), 9, &[]);
         assert!(out.starts_with(b"\x1b[?2026h\x1b[?25l\x1b[1A\r\x1b[J"));
         assert!(out.ends_with(b"\r\x1b[1C\x1b[?25h\x1b[?2026l"));
     }
@@ -302,7 +338,7 @@ mod tests {
     #[test]
     fn cursor_in_the_middle_of_wrapped_line() {
         let mut r = Renderer::new();
-        let out = r.draw(b"$ ", &chars("123456789ab"), 1, 10);
+        let out = r.draw(&view(b"$ ", &chars("123456789ab"), 10), 1, &[]);
         // The cursor is on the first row, two rows above the end.
         assert!(out.ends_with(b"\x1b[1A\r\x1b[3C\x1b[?25h\x1b[?2026l"));
         assert_eq!(r.row, 0);
@@ -311,14 +347,44 @@ mod tests {
     #[test]
     fn wide_chars() {
         let mut r = Renderer::new();
-        let out = r.draw(b"$ ", &chars("あい"), 2, 80);
+        let out = r.draw(&view(b"$ ", &chars("あい"), 80), 2, &[]);
         assert!(out.ends_with(b"\r\x1b[6C\x1b[?25h\x1b[?2026l"));
+    }
+
+    #[test]
+    fn tabs_are_drawn_as_spaces() {
+        let mut r = Renderer::new();
+        let out = r.draw(&view(b"$ ", &chars("a\tb"), 80), 3, &[]);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("$ a     b\r\x1b[9C"), "{:?}", text);
+    }
+
+    #[test]
+    fn counts_rows_of_the_line() {
+        assert_eq!(view(b"$ ", &chars("ab"), 10).rows(), 1);
+        assert_eq!(view(b"$ ", &chars("12345678"), 10).rows(), 2);
+        assert_eq!(view(b"a\n$ ", &chars("123456789"), 10).rows(), 3);
+    }
+
+    #[test]
+    fn rows_below_the_line() {
+        let mut r = Renderer::new();
+        let below = vec!["one".to_string(), "two".to_string()];
+        let out = r.draw(&view(b"$ ", &chars("ab"), 80), 1, &below);
+        let text = String::from_utf8(out).unwrap();
+
+        // The rows follow the line, and the cursor goes back up two rows.
+        assert!(text.contains("$ ab\r\none\r\ntwo\x1b[2A\r\x1b[3C"), "{:?}", text);
+
+        // The next draw starts at the cursor row and erases the rows.
+        let out = r.draw(&view(b"$ ", &chars("ab"), 80), 1, &[]);
+        assert!(String::from_utf8(out).unwrap().contains("\r\x1b[J$ ab"));
     }
 
     #[test]
     fn finish_shows_cursor_after_suffix() {
         let mut r = Renderer::new();
-        let out = r.finish(b"$ ", &chars("ab"), b"^C", 80);
+        let out = r.finish(&view(b"$ ", &chars("ab"), 80), b"^C");
         assert_eq!(
             out,
             b"\x1b[?2026h\x1b[?25l\r\x1b[J$ ab\r\x1b[4C^C\r\n\x1b[?25h\x1b[?2026l"

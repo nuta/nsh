@@ -28,6 +28,7 @@ Write in a "simple Rust".
 - Add blank lines properly, like after an if block.
 - Add a concise 1-lined code comment per logical code block to explain what it does.
 - Add a comment when your intention is not obvious from the code.
+- Prefer methods over top-elvel functions.
 
 ## Testing
 

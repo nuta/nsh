@@ -10,6 +10,8 @@ mod args;
 mod arith;
 mod ast;
 mod builtins;
+mod cmdline;
+mod complete;
 mod eval;
 mod expand;
 mod glob;

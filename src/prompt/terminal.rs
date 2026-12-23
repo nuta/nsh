@@ -11,9 +11,15 @@ use nix::sys::termios::Termios;
 use nix::sys::termios::tcgetattr;
 use nix::sys::termios::tcsetattr;
 
+use crate::prompt::OUTPUT_FD;
 use crate::signal;
 
 const DEFAULT_COLUMNS: usize = 80;
+const DEFAULT_ROWS: usize = 24;
+
+/// Makes the terminal mark pasted text (bracketed paste).
+const ENABLE_PASTE: &[u8] = b"\x1b[?2004h";
+const DISABLE_PASTE: &[u8] = b"\x1b[?2004l";
 
 /// Puts the terminal in raw mode. The original mode is restored on drop.
 pub struct RawMode {
@@ -42,12 +48,15 @@ impl RawMode {
             return None;
         }
 
+        crate::io::write_all(OUTPUT_FD, ENABLE_PASTE);
         Some(RawMode { fd, original })
     }
 }
 
 impl Drop for RawMode {
     fn drop(&mut self) {
+        crate::io::write_all(OUTPUT_FD, DISABLE_PASTE);
+
         // SAFETY: the file descriptor outlives this short-lived borrow.
         let borrowed = unsafe { BorrowedFd::borrow_raw(self.fd) };
         let _ = tcsetattr(borrowed, SetArg::TCSADRAIN, &self.original);
@@ -101,11 +110,31 @@ pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
 
 /// Returns the number of columns of the terminal on `fd`.
 pub fn columns(fd: i32) -> usize {
-    let mut size: libc::winsize = unsafe { mem::zeroed() };
-    let result = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) };
-    if result < 0 || size.ws_col == 0 {
+    let columns = window_size(fd).ws_col as usize;
+    if columns == 0 {
         return DEFAULT_COLUMNS;
     }
 
-    size.ws_col as usize
+    columns
+}
+
+/// Returns the number of rows of the terminal on `fd`.
+pub fn rows(fd: i32) -> usize {
+    let rows = window_size(fd).ws_row as usize;
+    if rows == 0 {
+        return DEFAULT_ROWS;
+    }
+
+    rows
+}
+
+/// Returns the size of the terminal on `fd`. It is zero if unknown.
+fn window_size(fd: i32) -> libc::winsize {
+    let mut size: libc::winsize = unsafe { mem::zeroed() };
+    let result = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) };
+    if result < 0 {
+        return unsafe { mem::zeroed() };
+    }
+
+    size
 }

@@ -282,3 +282,186 @@ describe("job control", () => {
         expect(await session.command("fg")).toContain("no job control");
     });
 });
+
+describe("completion", () => {
+    /// Types text without a newline, presses Enter, and returns the output
+    /// up to the next prompt.
+    async function submit(session: Session, text: string): Promise<string> {
+        session.type(text + "\r");
+
+        // Every key press redraws the prompt: skip to the end of the line.
+        await session.waitFor("\r\n");
+        const output = await session.waitFor(PROMPT);
+        return output.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replaceAll("\r\n", "\n");
+    }
+
+    test("completes a file name", async () => {
+        await using session = await startSession();
+        await session.command("touch some-unique-file");
+        expect(await submit(session, "ls some-uniq\t")).toContain("some-unique-file\n");
+    });
+
+    test("completes a command name", async () => {
+        await using session = await startSession();
+        expect(await submit(session, "ech\thello")).toContain("hello\n");
+    });
+
+    test("completes functions and aliases", async () => {
+        await using session = await startSession();
+        await session.command("my_func_x() { echo from-func; }");
+        await session.command("alias my_alias_x='echo from-alias'");
+        expect(await submit(session, "my_func\t")).toContain("from-func\n");
+        expect(await submit(session, "my_alias\t")).toContain("from-alias\n");
+    });
+
+    test("completes a variable name", async () => {
+        await using session = await startSession();
+        await session.command("MYVAR_QQ=found");
+        expect(await submit(session, "echo $MYVAR_\t")).toContain("found\n");
+        expect(await submit(session, 'echo "${MYVAR_\t"')).toContain("found\n");
+    });
+
+    test("completes a directory with a slash", async () => {
+        await using session = await startSession();
+        await session.command("mkdir some-dir; touch some-dir/inner-file");
+        expect(await submit(session, "ls some-d\tinner-f\t")).toContain("inner-file\n");
+    });
+
+    test("cd completes only directories", async () => {
+        await using session = await startSession();
+        await session.command("mkdir adir; touch afile");
+        expect(await submit(session, "cd a\t; pwd")).toContain("/adir\n");
+    });
+
+    test("quotes special characters", async () => {
+        await using session = await startSession();
+        await session.command("touch 'my file'");
+        expect(await submit(session, "ls my\t")).toContain("my file\n");
+        expect(await submit(session, 'ls "my\t')).toContain("my file\n");
+    });
+
+    test("opens a menu with the first candidate selected", async () => {
+        await using session = await startSession();
+        await session.command("touch foo1 foo2");
+
+        // The first Enter accepts the candidate, the second runs the line.
+        session.type("echo foo\t");
+        await session.waitFor("\x1b[7mfoo1\x1b[0m  foo2");
+        session.type("\r\r");
+        await session.waitFor("foo1\r\n");
+        await session.waitFor(PROMPT);
+    });
+
+    test("Tab and arrows move the selection", async () => {
+        await using session = await startSession();
+        await session.command("touch foo1 foo2 foo3");
+        session.type("echo foo\t\t\r\r");
+        await session.waitFor("foo2\r\n");
+        await session.waitFor(PROMPT);
+
+        session.type("echo foo\t\x1b[Z\r\r");
+        await session.waitFor("foo3\r\n");
+        await session.waitFor(PROMPT);
+
+        session.type("echo foo\t\x1b[C\r\r");
+        await session.waitFor("foo2\r\n");
+        await session.waitFor(PROMPT);
+
+        session.type("echo foo\t\x1b[B\x1b[B\x1b[A\r\r");
+        await session.waitFor("foo2\r\n");
+        await session.waitFor(PROMPT);
+    });
+
+    test("Escape puts back what was typed", async () => {
+        await using session = await startSession();
+        await session.command("touch foo1 foo2");
+        session.type("echo foo\t\t");
+        await session.waitFor("foo2");
+        session.type("\x1b");
+        await Bun.sleep(150);
+        session.type("\r");
+        await session.waitFor("foo\r\n");
+        await session.waitFor(PROMPT);
+    });
+
+    test("a typed character accepts the selection and goes on", async () => {
+        await using session = await startSession();
+        await session.command("touch foo1 foo2");
+        session.type("echo foo\tX\r");
+        await session.waitFor("foo1 X\r\n");
+        await session.waitFor(PROMPT);
+    });
+
+    test("the menu is erased when the line is run", async () => {
+        await using session = await startSession();
+        await session.command("touch foo1 foo2");
+        session.type("echo foo\t");
+        await session.waitFor("\x1b[7mfoo1\x1b[0m  foo2");
+        session.type("\r\r");
+        await session.waitFor("\x1b[J");
+        expect(await session.command("echo still-works")).toContain("still-works\n");
+    });
+
+    test("completes the common prefix of the candidates", async () => {
+        await using session = await startSession();
+        await session.command("touch common-aa common-ab");
+        expect(await submit(session, "ls comm\ta")).toContain("common-aa");
+    });
+
+    test("completes after a redirection", async () => {
+        await using session = await startSession();
+        await session.command("echo data > redirect-target");
+        expect(await submit(session, "cat < redirect-t\t")).toContain("data\n");
+    });
+
+    test("does not repeat a closing quote or brace", async () => {
+        await using session = await startSession();
+        await session.command("touch 'my file'; MYVAR_QQ=found");
+        expect(await submit(session, 'ls "my fi"\x1b[D\t')).toContain("my file\n");
+        expect(await submit(session, "echo ${MYVAR_}\x1b[D\t")).toContain("found\n");
+    });
+
+    test("completes on a continuation line", async () => {
+        await using session = await startSession();
+        await session.command("echo data > unique-file");
+        session.type("cat \\\r");
+        await session.waitFor("> \r");
+        expect(await submit(session, "unique-f\t")).toContain("data\n");
+    });
+
+    test("does not quote a name inside an open quote of an earlier line", async () => {
+        await using session = await startSession();
+        await session.command("touch 'my file'");
+        session.type('echo "abc\r');
+        await session.waitFor("> \r");
+        expect(await submit(session, 'ls my\t"')).toContain("abc\nls my\n");
+    });
+
+    test("completes after an apostrophe in single quotes", async () => {
+        await using session = await startSession();
+        await session.command(`touch "it's-a" "it's-b"`);
+        session.type("echo 'it\t\t");
+        await session.waitFor("\x1b[7mit's-a\x1b[0m  it's-b");
+        session.type("\r\r");
+        await session.waitFor("it's-a\r\n");
+    });
+
+    test("completes commands in the default PATH", async () => {
+        await using session = await startSession();
+        await session.command("unset PATH");
+        expect(await submit(session, "unam\t")).toMatch(/Darwin|Linux/);
+    });
+
+    test("pasted tabs are not completed", async () => {
+        await using session = await startSession();
+        await session.command("touch foo1 foo2");
+        const output = await submit(session, "\x1b[200~\techo\tfoo\t\recho second\x1b[201~");
+        expect(output).toContain("foo\n");
+        expect(output).not.toContain("foo1");
+        await session.waitFor("second\r\n");
+        await session.waitFor(PROMPT);
+
+        // Completion works again after the paste.
+        expect(await submit(session, "ech\tdone")).toContain("done\n");
+    });
+});

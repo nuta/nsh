@@ -8,21 +8,30 @@
 //! - `format`: prompt formats (`Vec<Span>`) and rendering them.
 //! - `key`: decoding terminal input into key presses.
 //! - `render`: drawing the prompt and the line.
+//! - `menu`: a generic menu to pick an item from, drawn under the line.
+//! - `crate::complete`: Tab completion (the editor only applies its result).
 //! - `terminal`: raw mode and other low-level terminal access.
 mod buffer;
 pub mod format;
 mod key;
+pub mod menu;
 mod render;
 mod terminal;
 
 use std::mem;
 
+use crate::complete;
+use crate::complete::Completion;
+use crate::complete::Outcome;
 use crate::job::JobWatch;
 use crate::signal;
 use buffer::Buffer;
 use key::Event;
 use key::Key;
+use menu::Menu;
+use menu::Step;
 use render::Renderer;
+use render::View;
 use terminal::RawMode;
 
 /// The file descriptor the prompt and the line are drawn on.
@@ -54,6 +63,12 @@ pub struct LineEditor {
     pub watches: Vec<JobWatch>,
     /// The numbers of the jobs reported so far.
     pub reported_jobs: Vec<usize>,
+    /// The shell state used for Tab completion.
+    pub completion: complete::Env,
+    /// The earlier lines of the command being typed, with their newlines.
+    pub earlier: Vec<char>,
+    /// The input is pasted text: a tab is just a character.
+    pasting: bool,
 }
 
 impl LineEditor {
@@ -67,13 +82,22 @@ impl LineEditor {
             return ReadLine::Unavailable;
         };
 
-        let mut buffer = Buffer::new();
-        let mut renderer = Renderer::new();
+        // A paste may span lines, but a command may have read the rest of it.
+        if !terminal::wait_readable(fd, 0) {
+            self.pasting = false;
+        }
+
+        let mut line = Line {
+            prompt,
+            buffer: Buffer::new(),
+            menu: None,
+            renderer: Renderer::new(),
+        };
         let columns = terminal::columns(OUTPUT_FD);
         crate::io::write_all(OUTPUT_FD, &render::fresh_line(columns));
-        self.redraw(&mut renderer, prompt, &buffer);
+        line.redraw();
         loop {
-            let event = self.wait_event(fd, prompt, &buffer, &mut renderer);
+            let event = self.wait_event(fd, &mut line);
             let key = match event {
                 Event::Key(key) => key,
                 Event::Eof => {
@@ -81,47 +105,44 @@ impl LineEditor {
                     return ReadLine::Eof;
                 }
                 Event::Interrupt => {
-                    let columns = terminal::columns(OUTPUT_FD);
-                    let out = renderer.finish(prompt, buffer.chars(), b"^C", columns);
-                    crate::io::write_all(OUTPUT_FD, &out);
+                    line.finish(b"^C");
                     return ReadLine::Interrupted;
                 }
             };
 
-            match self.handle_key(key, &mut buffer, &mut renderer) {
+            // While the menu is open, it takes the keys it knows.
+            if line.menu_key(key) {
+                line.redraw();
+                continue;
+            }
+
+            match self.handle_key(key, &mut line) {
                 Action::Continue => {}
                 Action::Accept => break,
                 Action::Eof => {
-                    let columns = terminal::columns(OUTPUT_FD);
-                    let out = renderer.finish(prompt, buffer.chars(), b"", columns);
-                    crate::io::write_all(OUTPUT_FD, &out);
+                    line.finish(b"");
                     return ReadLine::Eof;
                 }
             }
 
             // While pasting, draw only after the last character.
             if !terminal::wait_readable(fd, 0) {
-                self.redraw(&mut renderer, prompt, &buffer);
+                line.redraw();
             }
         }
 
-        let columns = terminal::columns(OUTPUT_FD);
-        let out = renderer.finish(prompt, buffer.chars(), b"", columns);
-        crate::io::write_all(OUTPUT_FD, &out);
+        line.finish(b"");
 
-        let mut line = buffer.to_bytes();
-        line.push(b'\n');
-        ReadLine::Line(line)
+        self.earlier.extend_from_slice(line.buffer.chars());
+        self.earlier.push('\n');
+
+        let mut bytes = line.buffer.to_bytes();
+        bytes.push(b'\n');
+        ReadLine::Line(bytes)
     }
 
     /// Waits for a key press, reporting jobs that finish meanwhile.
-    fn wait_event(
-        &mut self,
-        fd: i32,
-        prompt: &[u8],
-        buffer: &Buffer,
-        renderer: &mut Renderer,
-    ) -> Event {
+    fn wait_event(&mut self, fd: i32, line: &mut Line) -> Event {
         while !self.watches.is_empty() && !terminal::wait_readable(fd, JOB_POLL_MS) {
             if signal::take(libc::SIGINT) {
                 return Event::Interrupt;
@@ -140,25 +161,17 @@ impl LineEditor {
 
             // Leave the line as is, and draw it again below the messages.
             if !messages.is_empty() {
-                let columns = terminal::columns(OUTPUT_FD);
-                let out = renderer.finish(prompt, buffer.chars(), b"", columns);
-                crate::io::write_all(OUTPUT_FD, &out);
+                line.finish(b"");
                 crate::io::write_all(OUTPUT_FD, messages.as_bytes());
-                renderer.reset();
-                self.redraw(renderer, prompt, buffer);
+                line.redraw();
             }
         }
 
         key::read_key(fd)
     }
 
-    fn redraw(&self, renderer: &mut Renderer, prompt: &[u8], buffer: &Buffer) {
-        let columns = terminal::columns(OUTPUT_FD);
-        let out = renderer.draw(prompt, buffer.chars(), buffer.cursor(), columns);
-        crate::io::write_all(OUTPUT_FD, &out);
-    }
-
-    fn handle_key(&self, key: Key, buffer: &mut Buffer, renderer: &mut Renderer) -> Action {
+    fn handle_key(&mut self, key: Key, line: &mut Line) -> Action {
+        let buffer = &mut line.buffer;
         match key {
             Key::Char(c) => buffer.insert(c),
             Key::Enter => return Action::Accept,
@@ -184,12 +197,103 @@ impl LineEditor {
             Key::Ctrl('t') => buffer.transpose(),
             Key::Ctrl('l') => {
                 crate::io::write_all(OUTPUT_FD, b"\x1b[H\x1b[2J");
-                renderer.reset();
+                line.renderer.reset();
             }
-            // Not supported yet: completion, etc.
+            Key::PasteStart => self.pasting = true,
+            Key::PasteEnd => self.pasting = false,
+            Key::Tab if self.pasting => buffer.insert('\t'),
+            Key::Tab => self.complete(line),
             _ => {}
         }
 
         Action::Continue
+    }
+
+    /// Completes the word before the cursor, or opens the menu.
+    fn complete(&self, line: &mut Line) {
+        let buffer = &mut line.buffer;
+
+        // Complete in the whole command, including its earlier lines.
+        let offset = self.earlier.len();
+        let mut text = self.earlier.clone();
+        text.extend_from_slice(buffer.chars());
+        let result = Completion::new(&text, offset + buffer.cursor(), &self.completion);
+
+        // The earlier lines can no longer be changed.
+        if result.start < offset {
+            return;
+        }
+
+        let start = result.start - offset;
+        match result.outcome {
+            Outcome::None => {}
+            Outcome::Insert(text) => buffer.replace_to_cursor(start, &text),
+            Outcome::List(items) => {
+                // Open the menu with the first item selected.
+                let original: String = buffer.chars()[start..buffer.cursor()].iter().collect();
+                let menu = Menu::new(items, start, original);
+                buffer.replace_to_cursor(start, menu.insert_text());
+                line.menu = Some(menu);
+            }
+        }
+    }
+}
+
+/// The line being edited, and what is needed to draw it.
+struct Line<'a> {
+    prompt: &'a [u8],
+    buffer: Buffer,
+    menu: Option<Menu>,
+    renderer: Renderer,
+}
+
+impl Line<'_> {
+    fn redraw(&mut self) {
+        let view = View {
+            prompt: self.prompt,
+            text: self.buffer.chars(),
+            columns: terminal::columns(OUTPUT_FD),
+        };
+
+        let mut below = Vec::new();
+        if let Some(menu) = &mut self.menu {
+            below = menu.rows(view.columns, terminal::rows(OUTPUT_FD), view.rows());
+        }
+
+        let out = self.renderer.draw(&view, self.buffer.cursor(), &below);
+        crate::io::write_all(OUTPUT_FD, &out);
+    }
+
+    /// Draws the line without the menu, and moves to the next row.
+    fn finish(&mut self, suffix: &[u8]) {
+        let view = View {
+            prompt: self.prompt,
+            text: self.buffer.chars(),
+            columns: terminal::columns(OUTPUT_FD),
+        };
+
+        let out = self.renderer.finish(&view, suffix);
+        crate::io::write_all(OUTPUT_FD, &out);
+    }
+
+    /// Handles a key press for the open menu. Returns false if there is no
+    /// menu or the key is for the line.
+    fn menu_key(&mut self, key: Key) -> bool {
+        let Some(menu) = &mut self.menu else {
+            return false;
+        };
+
+        let step = menu.key(key, terminal::columns(OUTPUT_FD));
+        match step {
+            Step::Select => self.buffer.replace_to_cursor(menu.start(), menu.insert_text()),
+            Step::Cancel => self.buffer.replace_to_cursor(menu.start(), menu.original()),
+            Step::Stay | Step::Accept | Step::Pass => {}
+        }
+
+        if matches!(step, Step::Accept | Step::Cancel | Step::Pass) {
+            self.menu = None;
+        }
+
+        step != Step::Pass
     }
 }

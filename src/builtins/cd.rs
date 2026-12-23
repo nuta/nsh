@@ -4,7 +4,6 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::MetadataExt;
 
 use super::error;
 use super::invalid_option;
@@ -15,19 +14,6 @@ use crate::io;
 use crate::process;
 use crate::shell::Shell;
 use crate::shell::Unwind;
-
-/// Returns true if two paths refer to the same directory.
-pub fn is_same_dir(a: &[u8], b: &[u8]) -> bool {
-    let Ok(a) = fs::metadata(OsStr::from_bytes(a)) else {
-        return false;
-    };
-
-    let Ok(b) = fs::metadata(OsStr::from_bytes(b)) else {
-        return false;
-    };
-
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
 
 /// Removes `.` and `..` components lexically. When a `..` follows a
 /// component, that component must refer to a directory (POSIX cd step 9).
@@ -267,7 +253,7 @@ pub fn pwd(shell: &mut Shell, argv: &[Vec<u8>]) -> Result<i32, Unwind> {
     let mut dir = None;
     if !physical {
         if let Some(pwd) = shell.get_var("PWD") {
-            if pwd.starts_with(b"/") && !has_dot_component(pwd) && is_same_dir(pwd, b".") {
+            if pwd.starts_with(b"/") && !has_dot_component(pwd) && process::is_same_dir(pwd, b".") {
                 dir = Some(pwd.to_vec());
             }
         }

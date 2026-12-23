@@ -267,6 +267,21 @@ fn is_binary_file(path: &[u8]) -> bool {
     false
 }
 
+/// Returns true if two paths refer to the same directory.
+pub fn is_same_dir(a: &[u8], b: &[u8]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(a) = fs::metadata(OsStr::from_bytes(a)) else {
+        return false;
+    };
+
+    let Ok(b) = fs::metadata(OsStr::from_bytes(b)) else {
+        return false;
+    };
+
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
 pub fn is_executable_file(path: &[u8]) -> bool {
     use std::os::unix::fs::PermissionsExt;
 

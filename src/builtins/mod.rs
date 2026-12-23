@@ -32,58 +32,79 @@ pub type Builtin = fn(&mut Shell, &[Vec<u8>]) -> Result<i32, Unwind>;
 
 /// Special builtins (POSIX 2.15): errors in them exit the shell, and
 /// assignments before them persist.
-pub fn find_special(name: &str) -> Option<Builtin> {
-    let builtin: Builtin = match name {
-        ":" => colon,
-        "." => eval::dot,
-        "break" => control::do_break,
-        "continue" => control::do_continue,
-        "eval" => eval::eval,
-        "exec" => eval::exec,
-        "exit" => control::exit,
-        "export" => vars::export,
-        "readonly" => vars::readonly,
-        "return" => control::do_return,
-        "set" => set::set,
-        "shift" => set::shift,
-        "times" => times::times,
-        "trap" => trap::trap,
-        "unset" => vars::unset,
-        _ => return None,
-    };
+const SPECIAL: &[(&str, Builtin)] = &[
+    (":", colon),
+    (".", eval::dot),
+    ("break", control::do_break),
+    ("continue", control::do_continue),
+    ("eval", eval::eval),
+    ("exec", eval::exec),
+    ("exit", control::exit),
+    ("export", vars::export),
+    ("readonly", vars::readonly),
+    ("return", control::do_return),
+    ("set", set::set),
+    ("shift", set::shift),
+    ("times", times::times),
+    ("trap", trap::trap),
+    ("unset", vars::unset),
+];
 
-    Some(builtin)
+pub fn find_special(name: &str) -> Option<Builtin> {
+    find(SPECIAL, name)
 }
 
 /// Regular builtins.
-pub fn find_regular(name: &str) -> Option<Builtin> {
-    let builtin: Builtin = match name {
-        "[" | "test" => test::test,
-        "alias" => alias::alias,
-        "bg" => jobs::bg,
-        "cd" => cd::cd,
-        "command" => command::command,
-        "echo" => echo::echo,
-        "false" => false_,
-        "fg" => jobs::fg,
-        "getopts" => getopts::getopts,
-        "hash" => command::hash,
-        "jobs" => jobs::jobs,
-        "kill" => trap::kill,
-        "local" => vars::local,
-        "printf" => printf::printf,
-        "pwd" => cd::pwd,
-        "read" => read::read,
-        "true" => colon,
-        "type" => command::type_,
-        "ulimit" => ulimit::ulimit,
-        "umask" => umask::umask,
-        "unalias" => alias::unalias,
-        "wait" => wait::wait,
-        _ => return None,
-    };
+const REGULAR: &[(&str, Builtin)] = &[
+    ("[", test::test),
+    ("test", test::test),
+    ("alias", alias::alias),
+    ("bg", jobs::bg),
+    ("cd", cd::cd),
+    ("command", command::command),
+    ("echo", echo::echo),
+    ("false", false_),
+    ("fg", jobs::fg),
+    ("getopts", getopts::getopts),
+    ("hash", command::hash),
+    ("jobs", jobs::jobs),
+    ("kill", trap::kill),
+    ("local", vars::local),
+    ("printf", printf::printf),
+    ("pwd", cd::pwd),
+    ("read", read::read),
+    ("true", colon),
+    ("type", command::type_),
+    ("ulimit", ulimit::ulimit),
+    ("umask", umask::umask),
+    ("unalias", alias::unalias),
+    ("wait", wait::wait),
+];
 
-    Some(builtin)
+pub fn find_regular(name: &str) -> Option<Builtin> {
+    find(REGULAR, name)
+}
+
+fn find(table: &[(&str, Builtin)], name: &str) -> Option<Builtin> {
+    for (builtin_name, builtin) in table {
+        if *builtin_name == name {
+            return Some(*builtin);
+        }
+    }
+
+    None
+}
+
+/// Returns the names of all builtins, for completion.
+pub fn names() -> Vec<String> {
+    let mut names = Vec::new();
+    for table in [SPECIAL, REGULAR] {
+        for (name, _) in table {
+            names.push(name.to_string());
+        }
+    }
+
+    names
 }
 
 fn colon(_shell: &mut Shell, _argv: &[Vec<u8>]) -> Result<i32, Unwind> {
@@ -192,4 +213,17 @@ pub fn quote_if_needed(text: &[u8]) -> Vec<u8> {
 pub fn parse_count(text: &[u8]) -> Option<usize> {
     let text = str::from_utf8(text).ok()?;
     text.parse::<usize>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_include_every_builtin() {
+        let names = names();
+        for name in ["export", "[", "test", "bg", "fg", "ulimit"] {
+            assert!(names.contains(&name.to_string()), "{} is missing", name);
+        }
+    }
 }
