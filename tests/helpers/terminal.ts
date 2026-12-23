@@ -5,6 +5,9 @@ const TIMEOUT_MS = 5000;
 /// The prompt used in tests.
 export const PROMPT = "nsh> ";
 
+/// The secondary prompt (PS2) with its marks, up to where the input starts.
+export const PS2_PROMPT = "\x1b]133;A;k=s;cl=line;redraw=0\x1b\\> \x1b]133;B\x1b\\";
+
 /// An interactive nsh running on a pseudo terminal.
 export class Session {
     private output = "";
@@ -68,7 +71,7 @@ export class Session {
         await this.waitFor(line + "\r\x1b[");
         await this.waitFor("\r\n");
         const output = await this.waitFor(PROMPT);
-        return output.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replaceAll("\r\n", "\n");
+        return stripEscapes(output).replaceAll("\r\n", "\n");
     }
 
     /// Returns the exit status of the shell.
@@ -82,6 +85,12 @@ export class Session {
         this.proc.terminal!.close();
         this.dir[Symbol.dispose]();
     }
+}
+
+/// Removes CSI sequences (colors, cursor movement) and OSC sequences (e.g.
+/// the semantic prompt marks).
+export function stripEscapes(text: string): string {
+    return text.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "");
 }
 
 /// Starts an interactive shell and waits for its first prompt.

@@ -8,12 +8,14 @@
 //! - `format`: prompt formats and rendering them.
 //! - `key`: decoding terminal input into key presses.
 //! - `render`: drawing the prompt and the line.
+//! - `mark`: semantic prompt marks for the terminal (OSC 133).
 //! - `menu`: a generic menu to pick an item from, drawn under the line.
 //! - `crate::complete`: Tab completion (the editor only applies its result).
 //! - `terminal`: raw mode and other low-level terminal access.
 mod buffer;
 pub mod format;
 mod key;
+mod mark;
 pub mod menu;
 mod render;
 mod terminal;
@@ -70,6 +72,11 @@ pub struct LineEditor {
     pub earlier: Vec<char>,
     /// The input is pasted text: a tab is just a character.
     pasting: bool,
+    /// The last line was read by the editor, so the terminal has the marks
+    /// of its prompt.
+    marked: bool,
+    /// The mark of the start of a command was sent, and its end wasn't.
+    running: bool,
 }
 
 impl LineEditor {
@@ -80,8 +87,11 @@ impl LineEditor {
     /// Reads one line from the terminal `fd`.
     pub fn read_line(&mut self, fd: i32, prompt: &[u8]) -> ReadLine {
         let Some(_raw_mode) = RawMode::enter(fd) else {
+            self.marked = false;
             return ReadLine::Unavailable;
         };
+
+        self.marked = true;
 
         // A paste may span lines, but a command may have read the rest of it.
         let keys = KeyReader::new(fd);
@@ -91,6 +101,7 @@ impl LineEditor {
 
         let mut line = Line {
             prompt,
+            continuation: !self.earlier.is_empty(),
             buffer: Buffer::new(),
             menu: None,
             renderer: Renderer::new(),
@@ -141,6 +152,22 @@ impl LineEditor {
         let mut bytes = line.buffer.to_bytes();
         bytes.push(b'\n');
         ReadLine::Line(bytes)
+    }
+
+    /// Tells the terminal that the command just read starts running.
+    pub fn start_command(&mut self) {
+        if self.marked {
+            crate::io::write_all(OUTPUT_FD, mark::COMMAND_START);
+            self.running = true;
+        }
+    }
+
+    /// Tells the terminal that the command has finished with `status`.
+    pub fn end_command(&mut self, status: i32) {
+        if self.running {
+            crate::io::write_all(OUTPUT_FD, &mark::command_end(status));
+            self.running = false;
+        }
     }
 
     /// Waits for a key press, reporting jobs that finish meanwhile.
@@ -244,6 +271,8 @@ impl LineEditor {
 /// The line being edited, and what is needed to draw it.
 struct Line<'a> {
     prompt: &'a [u8],
+    /// The line continues a command (the prompt is PS2).
+    continuation: bool,
     buffer: Buffer,
     menu: Option<Menu>,
     renderer: Renderer,
@@ -253,6 +282,7 @@ impl Line<'_> {
     fn redraw(&mut self) {
         let view = View {
             prompt: self.prompt,
+            continuation: self.continuation,
             text: self.buffer.chars(),
             columns: terminal::columns(OUTPUT_FD),
         };
@@ -270,6 +300,7 @@ impl Line<'_> {
     fn finish(&mut self, suffix: &[u8]) {
         let view = View {
             prompt: self.prompt,
+            continuation: self.continuation,
             text: self.buffer.chars(),
             columns: terminal::columns(OUTPUT_FD),
         };

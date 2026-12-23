@@ -5,7 +5,7 @@ import { constants } from "node:os";
 import path from "node:path";
 
 import { NSH_BIN, tempDir } from "./helpers/shell";
-import { PROMPT, type Session, startSession } from "./helpers/terminal";
+import { PROMPT, PS2_PROMPT, type Session, startSession } from "./helpers/terminal";
 
 describe("signals", () => {
     test("commands inherit ignored signals", async () => {
@@ -75,7 +75,7 @@ describe("signals", () => {
         await using session = await startSession();
         for (const line of ["if true", "echo 'open", "cat <<EOF", "echo $((1 +", "echo a &&"]) {
             session.type(line + "\r");
-            await session.waitFor("> \r");
+            await session.waitFor(PS2_PROMPT);
             session.type("abc");
             await session.waitFor("abc");
             session.type("\x03");
@@ -127,6 +127,26 @@ describe("startup and exit", () => {
         expect(await session.command("echo alive")).toContain("alive\n");
         session.type("exit 3\r");
         expect(await session.exited()).toBe(3);
+    });
+});
+
+describe("semantic prompt marks", () => {
+    test("mark the prompt, the input, and the output of a command", async () => {
+        await using session = await startSession();
+        session.type("sh -c 'echo out; exit 3'\r");
+        const output = await session.waitFor("\x1b]133;D;3\x1b\\");
+        expect(output).toEndWith("\x1b]133;C\x1b\\out\r\n\x1b]133;D;3\x1b\\");
+
+        // The next prompt.
+        const prompt = await session.waitFor(PROMPT + "\x1b]133;B\x1b\\");
+        expect(prompt).toEndWith("\x1b]133;A;cl=line;redraw=0\x1b\\" + PROMPT + "\x1b]133;B\x1b\\");
+    });
+
+    test("mark continuation lines as secondary prompts", async () => {
+        await using session = await startSession();
+        session.type("if true\r");
+        // PS2_PROMPT includes the mark of a secondary prompt.
+        await session.waitFor(PS2_PROMPT);
     });
 });
 
@@ -425,7 +445,7 @@ describe("completion", () => {
         await using session = await startSession();
         await session.command("echo data > unique-file");
         session.type("cat \\\r");
-        await session.waitFor("> \r");
+        await session.waitFor(PS2_PROMPT);
         expect(await submit(session, "unique-f\t")).toContain("data\n");
     });
 
@@ -433,7 +453,7 @@ describe("completion", () => {
         await using session = await startSession();
         await session.command("touch 'my file'");
         session.type('echo "abc\r');
-        await session.waitFor("> \r");
+        await session.waitFor(PS2_PROMPT);
         expect(await submit(session, 'ls my\t"')).toContain("abc\nls my\n");
     });
 

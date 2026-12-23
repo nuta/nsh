@@ -148,7 +148,14 @@ impl Shell {
 
             ran_any = true;
             let warned = self.exit_warned;
+            if let Some(prompt) = &mut lexer.prompt {
+                prompt.editor.start_command();
+            }
+
             let result = self.run_list(&list);
+            if let Some(prompt) = &mut lexer.prompt {
+                prompt.editor.end_command(self.status);
+            }
 
             // The warning about stopped jobs is only for the next command.
             if warned && self.interactive && result != Err(Unwind::Exit) {

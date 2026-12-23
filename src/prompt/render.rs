@@ -6,6 +6,8 @@
 use std::iter::Peekable;
 use std::str;
 
+use super::mark;
+
 /// A position on the screen, relative to the start of the prompt.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Pos {
@@ -76,6 +78,8 @@ impl Pos {
 /// What to draw: the prompt and the line, on a screen `columns` wide.
 pub struct View<'a> {
     pub prompt: &'a [u8],
+    /// The line continues a command (the prompt is PS2).
+    pub continuation: bool,
     pub text: &'a [char],
     pub columns: usize,
 }
@@ -200,7 +204,10 @@ impl Renderer {
 
         out.extend_from_slice(b"\r\x1b[J");
 
+        // Mark the prompt again on every draw since it's drawn again.
+        out.extend_from_slice(mark::prompt_start(view.continuation));
         out.extend_from_slice(view.prompt);
+        out.extend_from_slice(mark::INPUT_START);
         let mut pos = Pos::new(view.columns);
         pos.advance_prompt(view.prompt);
 
@@ -288,7 +295,12 @@ mod tests {
     }
 
     fn view<'a>(prompt: &'a [u8], text: &'a [char], columns: usize) -> View<'a> {
-        View { prompt, text, columns }
+        View {
+            prompt,
+            continuation: false,
+            text,
+            columns,
+        }
     }
 
     #[test]
@@ -302,9 +314,18 @@ mod tests {
         let out = r.draw(&view(b"$ ", &chars("ab"), 80), 1, &[]);
         assert_eq!(
             out,
-            b"\x1b[?2026h\x1b[?25l\r\x1b[J$ ab\r\x1b[3C\x1b[?25h\x1b[?2026l"
+            b"\x1b[?2026h\x1b[?25l\r\x1b[J\x1b]133;A;cl=line;redraw=0\x1b\\$ \x1b]133;B\x1b\\ab\r\x1b[3C\x1b[?25h\x1b[?2026l"
         );
         assert_eq!(r.row, 0);
+    }
+
+    #[test]
+    fn continuation_lines_are_secondary_prompts() {
+        let mut r = Renderer::new();
+        let mut view = view(b"> ", &[], 80);
+        view.continuation = true;
+        let text = String::from_utf8(r.draw(&view, 0, &[])).unwrap();
+        assert!(text.contains("\x1b]133;A;k=s;cl=line;redraw=0\x1b\\> \x1b]133;B\x1b\\"));
     }
 
     #[test]
@@ -325,7 +346,7 @@ mod tests {
         let out = r.draw(&view(b"$ ", &chars("12345678"), 10), 8, &[]);
         assert_eq!(
             out,
-            b"\x1b[?2026h\x1b[?25l\r\x1b[J$ 12345678 \r\r\x1b[?25h\x1b[?2026l"
+            b"\x1b[?2026h\x1b[?25l\r\x1b[J\x1b]133;A;cl=line;redraw=0\x1b\\$ \x1b]133;B\x1b\\12345678 \r\r\x1b[?25h\x1b[?2026l"
         );
         assert_eq!(r.row, 1);
 
@@ -356,7 +377,7 @@ mod tests {
         let mut r = Renderer::new();
         let out = r.draw(&view(b"$ ", &chars("a\tb"), 80), 3, &[]);
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("$ a     b\r\x1b[9C"), "{:?}", text);
+        assert!(text.contains("\\a     b\r\x1b[9C"), "{:?}", text);
     }
 
     #[test]
@@ -374,11 +395,12 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
 
         // The rows follow the line, and the cursor goes back up two rows.
-        assert!(text.contains("$ ab\r\none\r\ntwo\x1b[2A\r\x1b[3C"), "{:?}", text);
+        assert!(text.contains("B\x1b\\ab\r\none\r\ntwo\x1b[2A\r\x1b[3C"), "{:?}", text);
 
         // The next draw starts at the cursor row and erases the rows.
         let out = r.draw(&view(b"$ ", &chars("ab"), 80), 1, &[]);
-        assert!(String::from_utf8(out).unwrap().contains("\r\x1b[J$ ab"));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\r\x1b[J\x1b]133;A;cl=line;redraw=0\x1b\\$ \x1b]133;B\x1b\\ab"));
     }
 
     #[test]
@@ -387,7 +409,7 @@ mod tests {
         let out = r.finish(&view(b"$ ", &chars("ab"), 80), b"^C");
         assert_eq!(
             out,
-            b"\x1b[?2026h\x1b[?25l\r\x1b[J$ ab\r\x1b[4C^C\r\n\x1b[?25h\x1b[?2026l"
+            b"\x1b[?2026h\x1b[?25l\r\x1b[J\x1b]133;A;cl=line;redraw=0\x1b\\$ \x1b]133;B\x1b\\ab\r\x1b[4C^C\r\n\x1b[?25h\x1b[?2026l"
         );
         assert_eq!(r.row, 0);
     }
