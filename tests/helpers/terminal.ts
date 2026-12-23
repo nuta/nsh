@@ -15,7 +15,7 @@ export class Session {
     private dir = tempDir();
     private proc: Bun.Subprocess;
 
-    constructor(env: Record<string, string>) {
+    constructor(env: Record<string, string | undefined>) {
         const decoder = new TextDecoder();
         this.proc = Bun.spawn([NSH_BIN], {
             cwd: this.dir.path,
@@ -95,9 +95,13 @@ export function stripEscapes(text: string): string {
     return text.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "");
 }
 
-/// Starts an interactive shell and waits for its first prompt.
-export async function startSession(env: Record<string, string> = {}): Promise<Session> {
+/// Starts an interactive shell and waits for its first prompt. An undefined
+/// value unsets the variable.
+export async function startSession(
+    env: Record<string, string | undefined> = {},
+    prompt: string = PROMPT,
+): Promise<Session> {
     const session = new Session(env);
-    await session.waitFor(PROMPT);
+    await session.waitFor(prompt);
     return session;
 }

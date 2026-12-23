@@ -6,6 +6,8 @@
 //!
 //! - `buffer`: the text being edited and the cursor.
 //! - `format`: prompt formats and rendering them.
+//! - `git`: the git status in the prompt.
+//! - `watcher`: watching a directory for changes (here, the git directory).
 //! - `key`: decoding terminal input into key presses.
 //! - `render`: drawing the prompt and the line.
 //! - `highlight`: syntax highlighting of the line.
@@ -15,12 +17,14 @@
 //! - `terminal`: raw mode and other low-level terminal access.
 mod buffer;
 pub mod format;
+mod git;
 mod highlight;
 mod key;
 mod mark;
 pub mod menu;
 mod render;
 mod terminal;
+mod watcher;
 
 use std::mem;
 
@@ -30,6 +34,7 @@ use crate::complete::Outcome;
 use crate::job::JobWatch;
 use crate::signal;
 use buffer::Buffer;
+use format::DefaultPrompt;
 use highlight::Highlighter;
 use highlight::Style;
 use key::Event;
@@ -40,6 +45,8 @@ use menu::Step;
 use render::Renderer;
 use render::View;
 use terminal::RawMode;
+use terminal::Ready;
+use watcher::Watcher;
 
 /// The file descriptor the prompt and the line are drawn on.
 const OUTPUT_FD: i32 = 2;
@@ -78,6 +85,11 @@ pub struct LineEditor {
     pub cwd: Option<Vec<u8>>,
     /// Draw the line without colors (`NO_COLOR` is set).
     pub no_color: bool,
+    /// The built-in prompt if PS1 is not set. It is drawn again when the
+    /// repository it shows changes.
+    pub default_prompt: Option<DefaultPrompt>,
+    /// Watches the git directory the default prompt shows.
+    git_watcher: Watcher,
     /// The input is pasted text: a tab is just a character.
     pasting: bool,
     /// The last line was read by the editor, so the terminal has the marks
@@ -112,8 +124,18 @@ impl LineEditor {
             self.pasting = false;
         }
 
+        // Watch the repository shown in the prompt, or stop watching.
+        if self.earlier.is_empty() {
+            let mut git_dir = None;
+            if let Some(default_prompt) = &self.default_prompt {
+                git_dir = default_prompt.git_dir();
+            }
+
+            self.git_watcher.watch(git_dir.as_deref());
+        }
+
         let mut line = Line {
-            prompt,
+            prompt: prompt.to_vec(),
             continuation: !self.earlier.is_empty(),
             earlier: self.earlier.clone(),
             buffer: Buffer::new(),
@@ -207,33 +229,71 @@ impl LineEditor {
         }
     }
 
-    /// Waits for a key press, reporting jobs that finish meanwhile.
+    /// Waits for a key press, reporting jobs that finish and redrawing the
+    /// prompt when the repository changes meanwhile.
     fn wait_event(&mut self, keys: &KeyReader, line: &mut Line) -> Event {
-        while !self.watches.is_empty() && !keys.wait(JOB_POLL_MS) {
-            if signal::take(libc::SIGINT) {
-                return Event::Interrupt;
+        loop {
+            // Wake up periodically only to check watched jobs.
+            let mut timeout_ms = -1;
+            if !self.watches.is_empty() {
+                timeout_ms = JOB_POLL_MS;
             }
 
-            let mut messages = String::new();
-            for watch in mem::take(&mut self.watches) {
-                match watch.poll() {
-                    Some(message) => {
-                        messages.push_str(&message);
-                        self.reported_jobs.push(watch.id);
+            match keys.wait_with(self.git_watcher.fd(), timeout_ms) {
+                Ready::Input => return keys.read(),
+                Ready::Other => self.refresh_prompt(line),
+                Ready::None => {
+                    // The wait may have been interrupted by Ctrl-C.
+                    if signal::take(libc::SIGINT) {
+                        return Event::Interrupt;
                     }
-                    None => self.watches.push(watch),
+
+                    self.report_finished_jobs(line);
                 }
             }
+        }
+    }
 
-            // Leave the line as is, and draw it again below the messages.
-            if !messages.is_empty() {
-                line.finish(b"");
-                crate::io::write_all(OUTPUT_FD, messages.as_bytes());
-                line.redraw();
+    /// Reports the watched jobs which have finished.
+    fn report_finished_jobs(&mut self, line: &mut Line) {
+        let mut messages = String::new();
+        for watch in mem::take(&mut self.watches) {
+            match watch.poll() {
+                Some(message) => {
+                    messages.push_str(&message);
+                    self.reported_jobs.push(watch.id);
+                }
+                None => self.watches.push(watch),
             }
         }
 
-        keys.read()
+        // Leave the line as is, and draw it again below the messages.
+        if !messages.is_empty() {
+            line.finish(b"");
+            crate::io::write_all(OUTPUT_FD, messages.as_bytes());
+            line.redraw();
+        }
+    }
+
+    /// Draws the default prompt again if the repository it shows changed.
+    fn refresh_prompt(&mut self, line: &mut Line) {
+        // Consume the events even if the prompt is not redrawn.
+        if !self.git_watcher.drain() || line.continuation {
+            return;
+        }
+
+        let Some(default_prompt) = &self.default_prompt else {
+            return;
+        };
+
+        // Most changes in the git directory do not change the prompt.
+        let prompt = default_prompt.render();
+        if prompt == line.prompt {
+            return;
+        }
+
+        line.prompt = prompt;
+        line.redraw();
     }
 
     fn handle_key(&mut self, key: Key, line: &mut Line) -> Action {
@@ -306,8 +366,8 @@ impl LineEditor {
 }
 
 /// The line being edited, and what is needed to draw it.
-struct Line<'a> {
-    prompt: &'a [u8],
+struct Line {
+    prompt: Vec<u8>,
     /// The line continues a command (the prompt is PS2).
     continuation: bool,
     /// The earlier lines of the command, with their newlines.
@@ -319,7 +379,7 @@ struct Line<'a> {
     highlighter: Option<Highlighter>,
 }
 
-impl Line<'_> {
+impl Line {
     /// Returns the style of each character of the line, or nothing to draw
     /// it plain.
     fn styles(&mut self) -> Vec<Style> {
@@ -336,7 +396,7 @@ impl Line<'_> {
     fn redraw(&mut self) {
         let styles = self.styles();
         let view = View {
-            prompt: self.prompt,
+            prompt: &self.prompt,
             continuation: self.continuation,
             text: self.buffer.chars(),
             styles: &styles,
@@ -356,7 +416,7 @@ impl Line<'_> {
     fn finish(&mut self, suffix: &[u8]) {
         let styles = self.styles();
         let view = View {
-            prompt: self.prompt,
+            prompt: &self.prompt,
             continuation: self.continuation,
             text: self.buffer.chars(),
             styles: &styles,

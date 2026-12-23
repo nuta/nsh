@@ -521,3 +521,34 @@ describe("syntax highlighting", () => {
         expect(await session.command("echo plain")).toContain("plain\n");
     });
 });
+
+describe("git prompt", () => {
+    /// Runs git in `dir` without the user's configuration.
+    function git(dir: string, ...args: string[]) {
+        const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir, GIT_CONFIG_NOSYSTEM: "1" };
+        const result = Bun.spawnSync(["git", "-C", dir, ...args], { env });
+        expect(result.exitCode).toBe(0);
+    }
+
+    test("the default prompt shows the branch and updates while waiting", async () => {
+        using repo = tempDir();
+        git(repo.path, "init", "-q", "-b", "main");
+        await using session = await startSession({ PS1: undefined }, " $ ");
+
+        session.type(`cd ${repo.path}\r`);
+        await session.waitFor("\x1b[32m[main]\x1b[0m $ ");
+
+        // Another process switches the branch and starts a merge.
+        git(repo.path, "symbolic-ref", "HEAD", "refs/heads/topic");
+        await session.waitFor("\x1b[32m[topic]\x1b[0m $ ");
+        writeFileSync(path.join(repo.path, ".git", "MERGE_HEAD"), "");
+        await session.waitFor("\x1b[32m[topic|merge]\x1b[0m $ ");
+
+        // What is being typed is kept.
+        session.type("echo hi");
+        await session.waitFor("echo hi");
+        git(repo.path, "symbolic-ref", "HEAD", "refs/heads/main");
+        await session.waitFor("\x1b[32m[main|merge]\x1b[0m $ ");
+        await session.waitFor("echo hi");
+    });
+});

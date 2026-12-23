@@ -3,6 +3,7 @@ use std::str;
 
 use crate::prompt::terminal;
 use crate::prompt::terminal::Byte;
+use crate::prompt::terminal::Ready;
 
 /// How long to wait for the rest of an escape sequence.
 const ESCAPE_TIMEOUT_MS: i32 = 50;
@@ -88,6 +89,13 @@ impl KeyReader {
     /// Returns false if there is none.
     pub fn wait(&self, timeout_ms: i32) -> bool {
         terminal::wait_readable(self.fd, timeout_ms)
+    }
+
+    /// Waits until there is input or `other_fd` is readable, for at most
+    /// `timeout_ms` milliseconds (forever if negative). A negative `other_fd`
+    /// is ignored.
+    pub fn wait_with(&self, other_fd: i32, timeout_ms: i32) -> Ready {
+        terminal::wait_either(self.fd, other_fd, timeout_ms)
     }
 
     /// Reads the next key press.

@@ -108,6 +108,48 @@ pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
     n > 0
 }
 
+/// Which file descriptor `wait_either` found readable.
+pub enum Ready {
+    Input,
+    Other,
+    /// Timed out, or interrupted by a signal.
+    None,
+}
+
+/// Waits until `fd` or `other_fd` is readable, for at most `timeout_ms`
+/// milliseconds (forever if negative). `fd` wins if both are. A negative
+/// `other_fd` is ignored by poll(2).
+pub fn wait_either(fd: i32, other_fd: i32, timeout_ms: i32) -> Ready {
+    let mut pollfds = [
+        libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: other_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+
+    let n = unsafe { libc::poll(pollfds.as_mut_ptr(), 2, timeout_ms) };
+    if n <= 0 {
+        return Ready::None;
+    }
+
+    // Also on POLLHUP or POLLERR: reading tells the end of the input.
+    if pollfds[0].revents != 0 {
+        return Ready::Input;
+    }
+
+    if pollfds[1].revents != 0 {
+        return Ready::Other;
+    }
+
+    Ready::None
+}
+
 /// Returns the number of columns of the terminal on `fd`.
 pub fn columns(fd: i32) -> usize {
     let columns = window_size(fd).ws_col as usize;

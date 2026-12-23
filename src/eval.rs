@@ -197,14 +197,15 @@ impl Shell {
         self.report_jobs();
 
         // Without PS1, show the built-in default prompt.
+        let mut default_prompt = None;
         let ps1 = match self.get_var("PS1") {
             Some(_) => self.expand_value("PS1"),
             None => {
-                let context = format::Context {
-                    cwd: self.get_var("PWD").unwrap_or_default(),
-                    home: self.get_var("HOME"),
-                };
-                format::Format::default().render(&context)
+                let cwd = self.get_var("PWD").unwrap_or_default();
+                let prompt = format::DefaultPrompt::new(cwd, self.get_var("HOME"));
+                let rendered = prompt.render();
+                default_prompt = Some(prompt);
+                rendered
             }
         };
 
@@ -219,6 +220,7 @@ impl Shell {
         if let Some(prompt) = &mut lexer.prompt {
             prompt.ps1 = ps1;
             prompt.ps2 = ps2;
+            prompt.editor.default_prompt = default_prompt;
             prompt.first = true;
             prompt.editor.completion = completion_env;
             prompt.editor.cwd = cwd;
