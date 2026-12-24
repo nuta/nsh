@@ -12,6 +12,8 @@
 //! - `render`: drawing the prompt and the line.
 //! - `highlight`: syntax highlighting of the line.
 //! - `mark`: semantic prompt marks for the terminal (OSC 133).
+//! - `history`: the command history shared through a file.
+//! - `search`: the incremental history search (Ctrl-R).
 //! - `menu`: a generic menu to pick an item from, drawn under the line.
 //! - `crate::complete`: Tab completion (the editor only applies its result).
 //! - `terminal`: raw mode and other low-level terminal access.
@@ -19,14 +21,17 @@ mod buffer;
 pub mod format;
 mod git;
 mod highlight;
+pub mod history;
 mod key;
 mod mark;
 pub mod menu;
 mod render;
+mod search;
 mod terminal;
 mod watcher;
 
 use std::mem;
+use std::time::Instant;
 
 use crate::complete;
 use crate::complete::Completion;
@@ -37,6 +42,8 @@ use buffer::Buffer;
 use format::DefaultPrompt;
 use highlight::Highlighter;
 use highlight::Style;
+use history::Entry;
+use history::History;
 use key::Event;
 use key::Key;
 use key::KeyReader;
@@ -44,6 +51,8 @@ use menu::Menu;
 use menu::Step;
 use render::Renderer;
 use render::View;
+use search::Search;
+use search::Step as SearchStep;
 use terminal::RawMode;
 use terminal::Ready;
 use watcher::Watcher;
@@ -83,6 +92,10 @@ pub struct LineEditor {
     pub earlier: Vec<char>,
     /// The working directory reported to the terminal, if known.
     pub cwd: Option<Vec<u8>>,
+    /// The commands run so far, shared with other shells.
+    pub history: History,
+    /// When the running command started.
+    started: Option<(u64, Instant)>,
     /// Draw the line without colors (`NO_COLOR` is set).
     pub no_color: bool,
     /// The built-in prompt if PS1 is not set. It is drawn again when the
@@ -113,6 +126,9 @@ impl LineEditor {
 
         self.marked = true;
 
+        // Pick up the commands other shells ran meanwhile.
+        self.history.sync();
+
         // Report the working directory once per command.
         if self.earlier.is_empty() {
             self.report_cwd();
@@ -140,6 +156,9 @@ impl LineEditor {
             earlier: self.earlier.clone(),
             buffer: Buffer::new(),
             menu: None,
+            search: None,
+            recall: None,
+            draft: Vec::new(),
             renderer: Renderer::new(),
             highlighter: None,
         };
@@ -165,6 +184,12 @@ impl LineEditor {
                     return ReadLine::Interrupted;
                 }
             };
+
+            // While searching the history, the search takes the keys.
+            if line.search_key(key, &self.history) {
+                line.redraw();
+                continue;
+            }
 
             // While the menu is open, it takes the keys it knows.
             if line.menu_key(key) {
@@ -215,6 +240,7 @@ impl LineEditor {
 
     /// Tells the terminal that the command just read starts running.
     pub fn start_command(&mut self) {
+        self.started = Some((history::now(), Instant::now()));
         if self.marked {
             crate::io::write_all(OUTPUT_FD, mark::COMMAND_START);
             self.running = true;
@@ -223,10 +249,41 @@ impl LineEditor {
 
     /// Tells the terminal that the command has finished with `status`.
     pub fn end_command(&mut self, status: i32) {
+        self.record_history(status);
         if self.running {
             crate::io::write_all(OUTPUT_FD, &mark::command_end(status));
             self.running = false;
         }
+    }
+
+    /// Adds the command just run, which the prompt read, to the history.
+    fn record_history(&mut self, status: i32) {
+        let Some((time, started)) = self.started.take() else {
+            return;
+        };
+
+        let text: String = self.earlier.iter().collect();
+        let command = text.trim_end_matches('\n');
+
+        // Like `ignorespace`, a leading space keeps the command out. The same
+        // command again is not worth another entry.
+        if command.is_empty() || command.starts_with(' ') {
+            return;
+        }
+
+        if let Some(last) = self.history.entries().last()
+            && last.command == command.as_bytes()
+        {
+            return;
+        }
+
+        self.history.add(Entry {
+            time,
+            duration_ms: started.elapsed().as_millis() as u64,
+            exit: status,
+            cwd: self.cwd.clone().unwrap_or_default(),
+            command: command.as_bytes().to_vec(),
+        });
     }
 
     /// Waits for a key press, reporting jobs that finish and redrawing the
@@ -325,6 +382,12 @@ impl LineEditor {
                 crate::io::write_all(OUTPUT_FD, b"\x1b[H\x1b[2J");
                 line.renderer.reset();
             }
+            Key::Up | Key::Ctrl('p') => self.recall(line, true),
+            Key::Down | Key::Ctrl('n') => self.recall(line, false),
+            Key::Ctrl('r') => {
+                let cwd = self.cwd.clone().unwrap_or_default();
+                line.search = Some(Search::new(&self.history, &cwd));
+            }
             Key::PasteStart => self.pasting = true,
             Key::PasteEnd => self.pasting = false,
             Key::Tab if self.pasting => buffer.insert('\t'),
@@ -333,6 +396,49 @@ impl LineEditor {
         }
 
         Action::Continue
+    }
+
+    /// Puts the previous (`older`) or next command of the history in the
+    /// line. Past the newest, the line is as it was typed.
+    fn recall(&self, line: &mut Line, older: bool) {
+        let entries = self.history.entries();
+        let mut index = match line.recall {
+            Some(index) => index,
+            None => entries.len(),
+        };
+
+        loop {
+            if older && index == 0 {
+                return;
+            }
+
+            if older {
+                index -= 1;
+            } else {
+                index += 1;
+            }
+
+            if index >= entries.len() {
+                if line.recall.take().is_some() {
+                    let draft: String = line.draft.iter().collect();
+                    line.buffer.set(&draft);
+                }
+
+                return;
+            }
+
+            if !entries[index].is_single_line() {
+                continue;
+            }
+
+            if line.recall.is_none() {
+                line.draft = line.buffer.chars().to_vec();
+            }
+
+            line.recall = Some(index);
+            line.buffer.set(&String::from_utf8_lossy(&entries[index].command));
+            return;
+        }
     }
 
     /// Completes the word before the cursor, or opens the menu.
@@ -374,6 +480,12 @@ struct Line {
     earlier: Vec<char>,
     buffer: Buffer,
     menu: Option<Menu>,
+    /// The history search, which replaces the line while it is open.
+    search: Option<Search>,
+    /// The entry of the history shown in the line by Up and Down.
+    recall: Option<usize>,
+    /// What was typed before `recall`.
+    draft: Vec<char>,
     renderer: Renderer,
     /// None if the line is drawn without colors.
     highlighter: Option<Highlighter>,
@@ -394,6 +506,11 @@ impl Line {
     }
 
     fn redraw(&mut self) {
+        if self.search.is_some() {
+            self.redraw_search();
+            return;
+        }
+
         let styles = self.styles();
         let view = View {
             prompt: &self.prompt,
@@ -412,8 +529,31 @@ impl Line {
         crate::io::write_all(OUTPUT_FD, &out);
     }
 
+    /// Draws the query as the prompt, with the candidates under it.
+    fn redraw_search(&mut self) {
+        let Some(search) = &self.search else {
+            return;
+        };
+
+        // The query is in the prompt, so the cursor stays right after it.
+        let prompt = search.prompt();
+        let view = View {
+            prompt: &prompt,
+            continuation: false,
+            text: &[],
+            styles: &[],
+            columns: terminal::columns(OUTPUT_FD),
+        };
+
+        let below = search.rows(view.columns);
+        let out = self.renderer.draw(&view, 0, &below);
+        crate::io::write_all(OUTPUT_FD, &out);
+    }
+
     /// Draws the line without the menu, and moves to the next row.
     fn finish(&mut self, suffix: &[u8]) {
+        // The line is what it was before the search.
+        self.search = None;
         let styles = self.styles();
         let view = View {
             prompt: &self.prompt,
@@ -425,6 +565,27 @@ impl Line {
 
         let out = self.renderer.finish(&view, suffix);
         crate::io::write_all(OUTPUT_FD, &out);
+    }
+
+    /// Handles a key press for the open search. Returns false if there is
+    /// none or the key is for the line.
+    fn search_key(&mut self, key: Key, history: &History) -> bool {
+        let Some(search) = &mut self.search else {
+            return false;
+        };
+
+        let step = search.key(key, history);
+        if matches!(step, SearchStep::Accept | SearchStep::Pass)
+            && let Some(entry) = search.selected()
+        {
+            self.buffer.set(&String::from_utf8_lossy(&entry.command));
+        }
+
+        if step != SearchStep::Stay {
+            self.search = None;
+        }
+
+        step != SearchStep::Pass
     }
 
     /// Handles a key press for the open menu. Returns false if there is no

@@ -552,3 +552,99 @@ describe("git prompt", () => {
         await session.waitFor("echo hi");
     });
 });
+
+describe("history", () => {
+    /// Ends the prompt, where the line starts.
+    const INPUT = "\x1b]133;B\x1b\\";
+
+    test("Up and Down recall commands", async () => {
+        await using session = await startSession();
+        await session.command("echo first");
+        await session.command("echo second");
+        session.type("\x1b[A\x1b[A");
+        await session.waitFor("echo first");
+        session.type("\x1b[B");
+        await session.waitFor("echo second");
+        session.type("\r");
+        await session.waitFor("second\r\n");
+    });
+
+    test("Down goes back to what was typed", async () => {
+        await using session = await startSession();
+        await session.command("echo old");
+        session.type("draft\x1b[A");
+        await session.waitFor("echo old");
+        session.type("\x1b[B");
+        await session.waitFor(PROMPT + INPUT + "draft");
+    });
+
+    test("Ctrl-R finds a command with a fuzzy query", async () => {
+        await using session = await startSession();
+        await session.command("echo hello-$((1+1)) world");
+        await session.command("echo other");
+        session.type("\x12hw");
+        await session.waitFor("\x1b[36m[history (^R to change the scope)]\x1b[0m: \x1b[1mhw\x1b[0m" + INPUT);
+        await session.waitFor("echo hello-$((1+1)) world");
+        session.type("\r");
+        await session.waitFor(PROMPT + INPUT + "echo hello-$((1+1)) world");
+        session.type("\r");
+        await session.waitFor("hello-2 world\r\n");
+    });
+
+    test("Ctrl-R again limits the search to the current directory", async () => {
+        await using session = await startSession();
+        await session.command("mkdir sub && cd sub");
+        await session.command("echo in-sub");
+        await session.command("cd ..");
+        await session.command("echo in-top");
+        session.type("\x12\x12");
+        await session.waitFor("\x1b[36m[history (same dir)]\x1b[0m: \x1b[1m\x1b[0m" + INPUT);
+        const rows = await session.waitFor("mkdir sub");
+        expect(rows).toContain("echo in-top");
+        expect(rows).not.toContain("in-sub");
+    });
+
+    test("Escape leaves the line as typed", async () => {
+        await using session = await startSession();
+        await session.command("echo old");
+        session.type("abc\x12old");
+        await session.waitFor("\x1b[36m[history (^R to change the scope)]\x1b[0m: \x1b[1mold\x1b[0m");
+        session.type("\x1b");
+        await session.waitFor(PROMPT + INPUT + "abc");
+        session.type("\r");
+        await session.waitFor("abc: command not found");
+    });
+
+    test("Tab in Ctrl-R fills the line without running it", async () => {
+        await using session = await startSession();
+        await session.command("echo old");
+        session.type("\x12old\t");
+        await session.waitFor(PROMPT + INPUT + "echo old");
+        session.type("\r");
+        await session.waitFor("old\r\n");
+    });
+
+    test("commands are shared with the next shell through HISTFILE", async () => {
+        using dir = tempDir();
+        const HISTFILE = path.join(dir.path, "history");
+        {
+            await using session = await startSession({ HISTFILE });
+            await session.command("echo remembered");
+        }
+
+        await using session = await startSession({ HISTFILE });
+        session.type("\x1b[A");
+        await session.waitFor("echo remembered");
+    });
+
+    test("a command starting with a space is not recorded", async () => {
+        using dir = tempDir();
+        const HISTFILE = path.join(dir.path, "history");
+        await using session = await startSession({ HISTFILE });
+        await session.command(" echo secret");
+        await session.command("echo public");
+        const text = await Bun.file(HISTFILE).text();
+        expect(text).toContain("echo public");
+        expect(text).not.toContain("secret");
+    });
+});

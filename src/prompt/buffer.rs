@@ -40,6 +40,12 @@ impl Buffer {
         self.cursor += 1;
     }
 
+    /// Replaces the whole text, leaving the cursor at the end.
+    pub fn set(&mut self, text: &str) {
+        self.chars = text.chars().collect();
+        self.cursor = self.chars.len();
+    }
+
     /// Replaces the text from `start` to the cursor, leaving the cursor
     /// after the new text.
     pub fn replace_to_cursor(&mut self, start: usize, text: &str) {

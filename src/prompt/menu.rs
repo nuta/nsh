@@ -154,7 +154,7 @@ impl Menu {
 }
 
 /// Cuts `text` to at most `max` columns.
-fn truncate(text: &str, max: usize) -> String {
+pub fn truncate(text: &str, max: usize) -> String {
     let mut out = String::new();
     let mut width = 0;
     for c in text.chars() {

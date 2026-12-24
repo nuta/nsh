@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::process::exit;
 use std::str;
 
@@ -37,6 +38,7 @@ use args::Opt;
 use io::Utf8Lossy;
 use lexer::Lexer;
 use lexer::Prompt;
+use prompt::history::History;
 use shell::Shell;
 use shell::Unwind;
 
@@ -233,6 +235,18 @@ fn run_startup_file(shell: &mut Shell, path: &[u8]) -> Result<(), Unwind> {
     }
 }
 
+/// Returns `$HISTFILE`, or `.nsh_history` in `$HOME`.
+fn history_path(shell: &Shell) -> Option<PathBuf> {
+    if let Some(file) = shell.get_var("HISTFILE")
+        && !file.is_empty()
+    {
+        return Some(PathBuf::from(OsStr::from_bytes(file)));
+    }
+
+    let home = shell.get_var("HOME")?;
+    Some(PathBuf::from(OsStr::from_bytes(home)).join(".nsh_history"))
+}
+
 /// Exits the shell, giving the terminal back to the process group that had it.
 fn exit_shell(shell: &mut Shell, original_pgrp: Option<i32>) -> ! {
     shell.run_exit_trap();
@@ -300,6 +314,11 @@ fn main() {
         // `exit` in a startup file exits the shell.
         if !invocation.norc && load_startup_files(&mut shell).is_err() {
             exit_shell(&mut shell, original_pgrp);
+        }
+
+        // After the startup files, which may set `HISTFILE`.
+        if let Some(prompt) = &mut lexer.prompt {
+            prompt.editor.history = History::new(history_path(&shell));
         }
     }
 
