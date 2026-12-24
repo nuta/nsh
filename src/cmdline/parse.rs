@@ -221,7 +221,7 @@ impl<'a> Parser<'a> {
 }
 
 fn is_reserved(text: &str) -> bool {
-    matches!(text, "!" | "{" | "if" | "then" | "else" | "elif" | "do" | "while" | "until")
+    matches!(text, "!" | "{" | "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "time")
 }
 
 /// Returns true for `NAME=value`.

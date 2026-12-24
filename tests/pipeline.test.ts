@@ -3,6 +3,20 @@ import { describe, expect, test } from "bun:test";
 import { expectStdout, run } from "./helpers/shell";
 
 describe("pipelines", () => {
+    test("time prints the times of the whole pipeline", async () => {
+        const script = `
+            time sleep 0.01 | echo a | tr a b
+            time -p ! true 2>/dev/null
+            echo $?
+            type time
+        `;
+
+        const result = await expectStdout(script, "b\n1\ntime is a shell keyword\n");
+        const line = /^real \d+\.\d{3}s {2}user \d+\.\d{3}s {2}sys \d+\.\d{3}s {2}cpu \d+% {2}mem \d+\.\dM\n/;
+        expect(result.stderr).toMatch(line);
+        expect(result.stderr).toMatch(/\nreal \d+\.\d\d\nuser \d+\.\d\d\nsys \d+\.\d\d\n$/);
+    });
+
     test("|& also pipes stderr", async () => {
         const script = `
             { echo out; echo err >&2; } |& cat

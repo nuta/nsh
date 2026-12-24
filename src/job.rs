@@ -400,8 +400,15 @@ impl Shell {
         let flags = if untraced { libc::WUNTRACED } else { 0 };
         loop {
             let mut status = 0;
-            let ret = unsafe { libc::waitpid(pid, &mut status, flags) };
+            let mut usage: libc::rusage = unsafe { mem::zeroed() };
+            let ret = unsafe { libc::wait4(pid, &mut status, flags, &mut usage) };
             if ret >= 0 {
+                // For `time`.
+                let memory = max_rss_bytes(&usage);
+                if memory > self.peak_child_memory {
+                    self.peak_child_memory = memory;
+                }
+
                 let state = State::from_wait(status);
                 self.record_state(pid, state);
                 return state;
@@ -714,5 +721,16 @@ impl Shell {
         self.last_job_order += 1;
         self.jobs[index].order = self.last_job_order;
         self.last_bg = Some(self.jobs[index].last_pid());
+    }
+}
+
+/// The peak memory of a process in bytes. `ru_maxrss` is in bytes on macOS
+/// but in kilobytes on Linux and the BSDs.
+fn max_rss_bytes(usage: &libc::rusage) -> u64 {
+    let max_rss = usage.ru_maxrss as u64;
+    if cfg!(target_os = "macos") {
+        max_rss
+    } else {
+        max_rss * 1024
     }
 }

@@ -28,9 +28,19 @@ pub enum Connector {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pipeline {
+    /// Prefixed by `time` (Bash): how to print the times taken.
+    pub time: Option<TimeFormat>,
     /// Prefixed by `!`.
     pub bang: bool,
     pub commands: Vec<Command>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TimeFormat {
+    /// `time`: our own one-line format. POSIX leaves it unspecified.
+    Default,
+    /// `time -p`: the format POSIX requires.
+    Posix,
 }
 
 #[derive(Debug, Clone, PartialEq)]

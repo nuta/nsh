@@ -209,6 +209,9 @@ pub struct Shell {
     /// The statuses of finished jobs removed from `jobs`, by process ID,
     /// until `wait` asks for them.
     pub finished_jobs: BTreeMap<i32, i32>,
+    /// The peak memory (in bytes) of the child processes waited for, for
+    /// `time`.
+    pub peak_child_memory: u64,
     /// Variables saved by `local` (and by assignments before a function
     /// call), restored when the function returns.
     pub scopes: Vec<Vec<(String, Option<Var>)>>,
@@ -264,6 +267,7 @@ impl Shell {
             last_job_order: 0,
             exit_warned: false,
             finished_jobs: BTreeMap::new(),
+            peak_child_memory: 0,
             scopes: Vec::new(),
             loop_depth: 0,
             func_depth: 0,

@@ -19,6 +19,7 @@ use crate::ast::RedirOp;
 use crate::ast::RedirTarget;
 use crate::ast::Redirect;
 use crate::ast::SimpleCommand;
+use crate::ast::TimeFormat;
 use crate::io::Utf8Lossy;
 use crate::lexer::Aliases;
 use crate::lexer::Lexer;
@@ -48,6 +49,8 @@ enum Keyword {
     Bang,
     /// `function name { ...; }` (Bash). POSIX allows it to be reserved.
     Function,
+    /// `time pipeline` (Bash). POSIX allows it to be reserved.
+    Time,
 }
 
 impl Keyword {
@@ -74,6 +77,7 @@ impl Keyword {
             b"}" => Keyword::RBrace,
             b"!" => Keyword::Bang,
             b"function" => Keyword::Function,
+            b"time" => Keyword::Time,
             _ => return None,
         };
 
@@ -261,6 +265,19 @@ impl<'a> Parser<'a> {
     }
 
     fn pipeline(&mut self) -> Result<Pipeline, ParseError> {
+        // `time [-p]` only at the start of a pipeline.
+        let mut time = None;
+        if self.peek_keyword()? == Some(Keyword::Time) {
+            self.next()?;
+            time = Some(TimeFormat::Default);
+            if let Token::Word(word, _) = self.peek()?
+                && word.literal() == Some(b"-p")
+            {
+                self.next()?;
+                time = Some(TimeFormat::Posix);
+            }
+        }
+
         let mut bang = false;
         if self.peek_keyword()? == Some(Keyword::Bang) {
             self.next()?;
@@ -284,7 +301,11 @@ impl<'a> Parser<'a> {
             self.skip_newlines()?;
         }
 
-        Ok(Pipeline { bang, commands })
+        Ok(Pipeline {
+            time,
+            bang,
+            commands,
+        })
     }
 
     /// Adds `2>&1` after the redirections of a command, for `|&`.
@@ -327,7 +348,8 @@ impl<'a> Parser<'a> {
                 Some(Keyword::Case) => self.case_clause()?,
                 Some(Keyword::LBrace) => self.brace_group()?,
                 Some(Keyword::Function) => return self.function_keyword(),
-                Some(Keyword::In) | None => return self.simple_command(),
+                // `time` elsewhere is the external command, as in Bash.
+                Some(Keyword::In | Keyword::Time) | None => return self.simple_command(),
                 Some(_) => return Err(self.unexpected()),
             },
             _ => return self.simple_command(),
@@ -865,6 +887,20 @@ mod tests {
 
         parse_err("function f echo\n");
         parse_err("function\n");
+    }
+
+    #[test]
+    fn time_keyword() {
+        let lists = parse("time a | b\ntime -p ! a\nc | time d\n");
+        assert_eq!(lists[0][0].and_or.first.time, Some(TimeFormat::Default));
+        assert_eq!(lists[0][0].and_or.first.commands.len(), 2);
+        assert_eq!(lists[1][0].and_or.first.time, Some(TimeFormat::Posix));
+        assert!(lists[1][0].and_or.first.bang);
+
+        // Not at the start of a pipeline, it's a command name.
+        let pipeline = &lists[2][0].and_or.first;
+        assert_eq!(pipeline.time, None);
+        assert_eq!(words(&pipeline.commands[1]), vec!["time", "d"]);
     }
 
     #[test]

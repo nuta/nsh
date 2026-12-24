@@ -15,6 +15,7 @@ use crate::ast::Redirect;
 use crate::ast::SimpleCommand;
 use crate::builtins;
 use crate::builtins::Builtin;
+use crate::builtins::times::Timer;
 use crate::complete;
 use crate::expand;
 use crate::io;
@@ -347,6 +348,18 @@ impl Shell {
     }
 
     fn run_pipeline(&mut self, pipeline: &Pipeline) -> Res {
+        let Some(format) = pipeline.time else {
+            return self.run_untimed_pipeline(pipeline);
+        };
+
+        // The times are printed even if the pipeline is aborted by an error.
+        let timer = Timer::start(self);
+        let result = self.run_untimed_pipeline(pipeline);
+        timer.report(self, format);
+        result
+    }
+
+    fn run_untimed_pipeline(&mut self, pipeline: &Pipeline) -> Res {
         // The pipefail setting when the pipeline starts is the one that
         // determines its exit status.
         let pipefail = self.opts.pipefail;

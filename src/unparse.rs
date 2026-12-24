@@ -8,6 +8,7 @@ use crate::ast::Pipeline;
 use crate::ast::RedirOp;
 use crate::ast::RedirTarget;
 use crate::ast::Redirect;
+use crate::ast::TimeFormat;
 use crate::word::Word;
 
 pub fn and_or(and_or: &AndOr) -> String {
@@ -56,6 +57,12 @@ fn push_and_or(out: &mut String, and_or: &AndOr) {
 }
 
 fn push_pipeline(out: &mut String, pipeline: &Pipeline) {
+    match pipeline.time {
+        Some(TimeFormat::Default) => out.push_str("time "),
+        Some(TimeFormat::Posix) => out.push_str("time -p "),
+        None => {}
+    }
+
     if pipeline.bang {
         out.push_str("! ");
     }

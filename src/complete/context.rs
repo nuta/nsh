@@ -249,6 +249,7 @@ mod tests {
         assert_eq!(at_end("if ec").position, Position::Command);
         assert_eq!(at_end("if true; then ec").position, Position::Command);
         assert_eq!(at_end("! ec").position, Position::Command);
+        assert_eq!(at_end("time ec").position, Position::Command);
         assert_eq!(at_end("FOO=1 echo ").position, Position::Argument);
     }
 
