@@ -267,6 +267,18 @@ describe("arithmetic expansion", () => {
 
         await expectStdout(script, "", { status: 2 });
     });
+
+    test("exponentiation", async () => {
+        const script = `
+            x=3
+            echo $((2 ** 10)) $((2 ** x ** 2)) $((2 * x ** 2)) $((-2 ** 2)) $((0 && 2 ** -1))
+            echo $((2 ** -1))
+            echo unreachable
+        `;
+
+        const result = await expectStdout(script, "1024 512 18 4 0\n", { status: 2 });
+        expect(result.stderr).toContain("exponent less than 0");
+    });
 });
 
 describe("field splitting", () => {

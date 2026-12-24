@@ -33,6 +33,8 @@ pub enum ArithError {
     ParameterNotSet(String),
     /// Division or modulo by zero.
     DivisionByZero,
+    /// `x ** y` with a negative `y`.
+    NegativeExponent,
     /// Assigning to a read-only variable.
     ReadOnly(String),
     /// An operator that isn't implemented.
@@ -56,6 +58,7 @@ impl fmt::Display for ArithError {
             ArithError::UnexpectedRParen => write!(f, "unexpected ')'"),
             ArithError::ParameterNotSet(name) => write!(f, "{}: variable is not set", name),
             ArithError::DivisionByZero => write!(f, "division by zero"),
+            ArithError::NegativeExponent => write!(f, "exponent less than 0"),
             ArithError::ReadOnly(name) => write!(f, "{}: cannot change read-only variable", name),
             ArithError::UnknownOperator(op) => write!(f, "'{}': unsupported operator", op),
         }
@@ -322,7 +325,7 @@ impl<'e> Arith<'_, 'e> {
 
     fn binary(&mut self, level: usize, eval: bool) -> Result<i64, ArithError> {
         if level == BINARY_LEVELS.len() {
-            return self.unary(eval);
+            return self.power(eval);
         }
 
         let mut lhs = self.binary(level + 1, eval)?;
@@ -357,6 +360,23 @@ impl<'e> Arith<'_, 'e> {
         }
 
         Ok(lhs)
+    }
+
+    /// `x ** y` (Bash): binds tighter than `*` and looser than unary
+    /// operators (`-2 ** 2` is 4), and is right-associative.
+    fn power(&mut self, eval: bool) -> Result<i64, ArithError> {
+        let base = self.unary(eval)?;
+        if self.peek_op() != Some("**") {
+            return Ok(base);
+        }
+
+        self.pos += 1;
+        let exponent = self.power(eval)?;
+        if !eval {
+            return Ok(0);
+        }
+
+        binary("**", base, exponent)
     }
 
     fn unary(&mut self, eval: bool) -> Result<i64, ArithError> {
@@ -479,6 +499,15 @@ fn binary(op: &str, lhs: i64, rhs: i64) -> Result<i64, ArithError> {
         "+" => lhs.wrapping_add(rhs),
         "-" => lhs.wrapping_sub(rhs),
         "*" => lhs.wrapping_mul(rhs),
+        "**" => {
+            if rhs < 0 {
+                return Err(ArithError::NegativeExponent);
+            }
+
+            // Larger exponents overflow anyway (except for 0, 1, and -1).
+            let exponent = rhs.min(u32::MAX as i64) as u32;
+            lhs.wrapping_pow(exponent)
+        }
         "/" | "%" => {
             if rhs == 0 {
                 return Err(ArithError::DivisionByZero);
@@ -527,6 +556,11 @@ mod tests {
         assert_eq!(calc("3 > 2 && 2 > 1"), 1);
         assert_eq!(calc("1 ? 2 : 3"), 2);
         assert_eq!(calc("!0 + ~0"), 0);
+        assert_eq!(calc("2 ** 10"), 1024);
+        assert_eq!(calc("2 ** 3 ** 2"), 512);
+        assert_eq!(calc("2 * 3 ** 2"), 18);
+        assert_eq!(calc("-2 ** 2"), 4);
+        assert_eq!(calc("2 ** 0"), 1);
     }
 
     #[test]
