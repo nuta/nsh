@@ -159,6 +159,8 @@ describe("Ctrl-C in an interactive shell", () => {
             stdin: "ignore",
             stdout: "pipe",
             stderr: "pipe",
+            // Don't let it take the terminal running the tests.
+            detached: true,
         });
 
         const [stdout] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);

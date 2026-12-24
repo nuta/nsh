@@ -67,6 +67,9 @@ export async function run(script: string, options: RunOptions = {}): Promise<Run
         stdin: stdin === undefined ? "ignore" : new Response(stdin),
         stdout: "pipe",
         stderr: "pipe",
+        // Run without a controlling terminal. Otherwise, shells with job
+        // control fight over the one running the tests, and get us stopped.
+        detached: true,
     });
 
     const [stdout, stderr, status] = await Promise.all([

@@ -190,6 +190,8 @@ describe("default prompt", () => {
             stdin: new Response(input),
             stdout: "pipe",
             stderr: "pipe",
+            // Don't let it take the terminal running the tests.
+            detached: true,
         });
 
         const [stderr] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
@@ -223,6 +225,8 @@ describe("~/.nshrc", () => {
             stdin: new Response(input),
             stdout: "pipe",
             stderr: "pipe",
+            // Don't let it take the terminal running the tests.
+            detached: true,
         });
 
         const [stdout, stderr, status] = await Promise.all([
@@ -262,7 +266,13 @@ describe("~/.nshrc", () => {
 
 describe("command line options", () => {
     async function nsh(...args: string[]) {
-        const proc = Bun.spawn([NSH_BIN, ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+        const proc = Bun.spawn([NSH_BIN, ...args], {
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
+            // Don't let it take the terminal running the tests.
+            detached: true,
+        });
         const [stdout, stderr, status] = await Promise.all([
             new Response(proc.stdout).text(),
             new Response(proc.stderr).text(),
