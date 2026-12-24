@@ -88,7 +88,7 @@ impl KeyReader {
     /// Waits until there is input, for at most `timeout_ms` milliseconds.
     /// Returns false if there is none.
     pub fn wait(&self, timeout_ms: i32) -> bool {
-        terminal::wait_readable(self.fd, timeout_ms)
+        crate::io::wait_readable(self.fd, timeout_ms)
     }
 
     /// Waits until there is input or `other_fd` is readable, for at most

@@ -559,6 +559,25 @@ describe("git prompt", () => {
     });
 });
 
+describe("read", () => {
+    test("-n, -s, and -p on a terminal", async () => {
+        await using session = await startSession();
+        session.type(`read -n 2 -s -p 'Q? ' a; echo; echo "[$a]"\r`);
+        await session.waitFor("Q? ");
+
+        // Two characters end the input without Enter, and are not echoed.
+        session.type("xy");
+        const output = await session.waitFor("[xy]");
+        expect(output.slice(0, -"[xy]".length)).not.toContain("xy");
+        await session.waitFor(PROMPT);
+
+        // The terminal modes are restored.
+        const modes = await session.command("stty -a");
+        expect(modes).toMatch(/(^|\s)echo(\s|$)/);
+        expect(modes).toMatch(/(^|\s)icanon(\s|$)/);
+    });
+});
+
 describe("history", () => {
     /// Ends the prompt, where the line starts.
     const INPUT = "\x1b]133;B\x1b\\";

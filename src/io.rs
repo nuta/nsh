@@ -43,6 +43,19 @@ pub fn read(fd: i32, buf: &mut [u8]) -> usize {
     }
 }
 
+/// Waits until `fd` has input, for at most `timeout_ms` milliseconds.
+/// Returns false on a timeout or if a signal interrupted the wait.
+pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+
+    let n = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+    n > 0
+}
+
 /// Reads a single byte so that we never consume more input than needed
 /// (e.g. beyond the line). Returns None at EOF or on an error.
 pub fn read_byte(fd: i32) -> Option<u8> {

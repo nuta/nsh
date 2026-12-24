@@ -205,6 +205,59 @@ describe("printf", () => {
 });
 
 describe("read", () => {
+    test("-n reads up to a number of characters", async () => {
+        const script = `
+            read -n 3 a; echo "[$a] $?"
+            read b; echo "[$b]"
+            read -n 2 c; echo "[$c]"
+            read -n 5 d; echo "[$d] $?"
+            read -n 5 e; echo "[$e] $?"
+            read -n 0 f; echo "[$f] $?"
+        `;
+
+        const expected = "[abc] 0\n[def]\n[hé]\n[llo] 0\n[x] 0\n[] 0\n";
+        await expectStdout(script, expected, { stdin: "abcdef\nhéllo\nx\n" });
+    });
+
+    test("-t times out with partial input", async () => {
+        const script = `
+            (printf part; sleep 1) | { read -t 0.2 a; echo "$? [$a]"; }
+        `;
+
+        await expectStdout(script, "142 [part]\n");
+    });
+
+    test("-t 0 checks for input without reading it", async () => {
+        // A regular file always has input available.
+        const script = `
+            echo line > f
+            { read -t 0 a; echo "$? [$a]"; read b; echo "[$b]"; } < f
+        `;
+
+        await expectStdout(script, "0 []\n[line]\n");
+    });
+
+    test("-p and -s do nothing without a terminal", async () => {
+        const script = `
+            read -s -p prompt a
+            echo "[$a]"
+        `;
+
+        const result = await expectStdout(script, "[x]\n", { stdin: "x\n" });
+        expect(result.stderr).toBe("");
+    });
+
+    test("invalid option arguments", async () => {
+        const script = `
+            read -n x a; echo $?
+            read -t -1 a; echo $?
+            read -t abc a; echo $?
+            read -p; echo $?
+        `;
+
+        await expectStdout(script, "2\n2\n2\n2\n");
+    });
+
     test("splits into variables", async () => {
         const script = `
             read a b
