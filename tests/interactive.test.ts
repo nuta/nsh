@@ -283,7 +283,9 @@ describe("job control", () => {
 
     test("a nested shell gives the terminal back", async () => {
         await using session = await startSession();
-        session.type(`sh -c '${NSH_BIN} --norc; read x; echo got=$x'\r`);
+
+        // Some sh (e.g. dash) pass PS1 down, and others (e.g. bash) drop it.
+        session.type(`sh -c 'unset PS1; ${NSH_BIN} --norc; read x; echo got=$x'\r`);
         await session.waitFor("\r\n");
         await session.waitFor(" $ ");
         session.type("sleep 0; echo inner\r");
@@ -368,9 +370,9 @@ describe("completion", () => {
 
     test("quotes special characters", async () => {
         await using session = await startSession();
-        await session.command("touch 'my file'");
-        expect(await submit(session, "ls my\t")).toContain("my file\n");
-        expect(await submit(session, 'ls "my\t')).toContain("my file\n");
+        await session.command("echo data > 'my file'");
+        expect(await submit(session, "cat my\t")).toContain("data\n");
+        expect(await submit(session, 'cat "my\t')).toContain("data\n");
     });
 
     test("opens a menu with the first candidate selected", async () => {
@@ -449,8 +451,8 @@ describe("completion", () => {
 
     test("does not repeat a closing quote or brace", async () => {
         await using session = await startSession();
-        await session.command("touch 'my file'; MYVAR_QQ=found");
-        expect(await submit(session, 'ls "my fi"\x1b[D\t')).toContain("my file\n");
+        await session.command("echo data > 'my file'; MYVAR_QQ=found");
+        expect(await submit(session, 'cat "my fi"\x1b[D\t')).toContain("data\n");
         expect(await submit(session, "echo ${MYVAR_}\x1b[D\t")).toContain("found\n");
     });
 
