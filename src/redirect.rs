@@ -207,7 +207,11 @@ impl Shell {
         undo: &RedirectUndo,
     ) -> Result<(), RedirectError> {
         let default_fd = match redirect.op {
-            RedirOp::Input | RedirOp::ReadWrite | RedirOp::DupInput | RedirOp::HereDoc => 0,
+            RedirOp::Input
+            | RedirOp::ReadWrite
+            | RedirOp::DupInput
+            | RedirOp::HereDoc
+            | RedirOp::HereString => 0,
             _ => 1,
         };
 
@@ -219,11 +223,7 @@ impl Shell {
                 return Err(RedirectError::Reported);
             };
 
-            // Save it before opening, since the new fd may be the same one.
-            self.save_fd(fd, undo);
-            let new_fd = heredoc_fd(&text)?;
-            process::move_fd(new_fd, fd);
-            return Ok(());
+            return self.redirect_text(fd, &text, undo);
         }
 
         let RedirTarget::Word(word) = &redirect.target else {
@@ -233,6 +233,13 @@ impl Shell {
         let Ok(target) = expand::expand_word(self, word) else {
             return Err(RedirectError::Reported);
         };
+
+        // Here-strings: like a here-document with the word and a newline.
+        if redirect.op == RedirOp::HereString {
+            let mut text = target;
+            text.push(b'\n');
+            return self.redirect_text(fd, &text, undo);
+        }
 
         // `<&n`, `>&n`, and `>&-`.
         if redirect.op == RedirOp::DupInput || redirect.op == RedirOp::DupOutput {
@@ -267,6 +274,20 @@ impl Shell {
         // same number, which must not be taken for the original.
         self.save_fd(fd, undo);
         let new_fd = self.open_file(redirect.op, &target)?;
+        process::move_fd(new_fd, fd);
+        Ok(())
+    }
+
+    /// Makes `fd` read `text`, for here-documents and here-strings.
+    fn redirect_text(
+        &mut self,
+        fd: i32,
+        text: &[u8],
+        undo: &RedirectUndo,
+    ) -> Result<(), RedirectError> {
+        // Save it before opening, since the new fd may be the same one.
+        self.save_fd(fd, undo);
+        let new_fd = heredoc_fd(text)?;
         process::move_fd(new_fd, fd);
         Ok(())
     }

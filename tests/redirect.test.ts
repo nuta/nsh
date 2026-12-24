@@ -237,3 +237,19 @@ EOF
         await expectStdout(script, "out\nin\nmore\nclosed\nc\na\nb\n");
     });
 });
+
+describe("here-strings", () => {
+    test("the expanded word and a newline", async () => {
+        const script = `
+            x="a  b"
+            cat <<< $x
+            cat <<<"$x"
+            read a b <<< "1 2"; echo "$a|$b"
+            cat <<< '' | wc -c | tr -d ' '
+            cat 3<<<three <&3
+            f() { cat <<< "$1"; }; f "*"
+        `;
+
+        await expectStdout(script, "a  b\na  b\n1|2\n1\nthree\n*\n");
+    });
+});

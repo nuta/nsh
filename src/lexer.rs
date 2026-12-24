@@ -53,6 +53,8 @@ pub enum Op {
     DLess,
     /// `<<-`
     DLessDash,
+    /// `<<<` (Bash)
+    TLess,
     /// `>>`
     DGreat,
     /// `<&`
@@ -81,6 +83,7 @@ impl Op {
             Op::Great => ">",
             Op::DLess => "<<",
             Op::DLessDash => "<<-",
+            Op::TLess => "<<<",
             Op::DGreat => ">>",
             Op::LessAnd => "<&",
             Op::GreatAnd => ">&",
@@ -100,6 +103,7 @@ impl Op {
             Op::LessAnd => RedirOp::DupInput,
             Op::GreatAnd => RedirOp::DupOutput,
             Op::DLess | Op::DLessDash => RedirOp::HereDoc,
+            Op::TLess => RedirOp::HereString,
             _ => return None,
         };
 
@@ -393,12 +397,19 @@ impl Lexer {
             self.bump();
         }
 
-        // `<<-`
+        // `<<-` and `<<<`.
         if op == Op::DLess {
             self.skip_line_continuations();
-            if self.peek() == Some(b'-') {
-                self.bump();
-                return Op::DLessDash;
+            match self.peek() {
+                Some(b'-') => {
+                    self.bump();
+                    return Op::DLessDash;
+                }
+                Some(b'<') => {
+                    self.bump();
+                    return Op::TLess;
+                }
+                _ => {}
             }
         }
 
@@ -1312,6 +1323,23 @@ mod tests {
 
     fn lit(text: &str) -> Token {
         Token::Word(Word::from_literal(text.as_bytes()), false)
+    }
+
+    #[test]
+    fn here_string_operator() {
+        assert_eq!(
+            tokens("cat <<<x <<-y <<z\n"),
+            vec![
+                lit("cat"),
+                Token::Op(Op::TLess),
+                lit("x"),
+                Token::Op(Op::DLessDash),
+                lit("y"),
+                Token::Op(Op::DLess),
+                lit("z"),
+                Token::Newline,
+            ]
+        );
     }
 
     #[test]

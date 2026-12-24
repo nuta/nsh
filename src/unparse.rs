@@ -208,6 +208,7 @@ fn push_redirect(out: &mut String, redirect: &Redirect) {
         RedirOp::DupInput => "<&",
         RedirOp::DupOutput => ">&",
         RedirOp::HereDoc => "<<",
+        RedirOp::HereString => "<<<",
     });
 
     match &redirect.target {

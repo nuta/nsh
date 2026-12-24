@@ -119,6 +119,8 @@ pub enum RedirOp {
     DupOutput,
     /// `<<` and `<<-`
     HereDoc,
+    /// `<<< word` (Bash): the expanded word and a newline as the input.
+    HereString,
 }
 
 #[derive(Debug, Clone, PartialEq)]
