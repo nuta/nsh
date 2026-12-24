@@ -46,30 +46,44 @@ enum Keyword {
     LBrace,
     RBrace,
     Bang,
+    /// `function name { ...; }` (Bash). POSIX allows it to be reserved.
+    Function,
 }
 
-fn keyword(word: &Word) -> Option<Keyword> {
-    let keyword = match word.literal()? {
-        b"if" => Keyword::If,
-        b"then" => Keyword::Then,
-        b"else" => Keyword::Else,
-        b"elif" => Keyword::Elif,
-        b"fi" => Keyword::Fi,
-        b"do" => Keyword::Do,
-        b"done" => Keyword::Done,
-        b"case" => Keyword::Case,
-        b"esac" => Keyword::Esac,
-        b"while" => Keyword::While,
-        b"until" => Keyword::Until,
-        b"for" => Keyword::For,
-        b"in" => Keyword::In,
-        b"{" => Keyword::LBrace,
-        b"}" => Keyword::RBrace,
-        b"!" => Keyword::Bang,
-        _ => return None,
-    };
+impl Keyword {
+    fn from_word(word: &Word) -> Option<Keyword> {
+        Keyword::from_bytes(word.literal()?)
+    }
 
-    Some(keyword)
+    fn from_bytes(text: &[u8]) -> Option<Keyword> {
+        let keyword = match text {
+            b"if" => Keyword::If,
+            b"then" => Keyword::Then,
+            b"else" => Keyword::Else,
+            b"elif" => Keyword::Elif,
+            b"fi" => Keyword::Fi,
+            b"do" => Keyword::Do,
+            b"done" => Keyword::Done,
+            b"case" => Keyword::Case,
+            b"esac" => Keyword::Esac,
+            b"while" => Keyword::While,
+            b"until" => Keyword::Until,
+            b"for" => Keyword::For,
+            b"in" => Keyword::In,
+            b"{" => Keyword::LBrace,
+            b"}" => Keyword::RBrace,
+            b"!" => Keyword::Bang,
+            b"function" => Keyword::Function,
+            _ => return None,
+        };
+
+        Some(keyword)
+    }
+}
+
+/// Returns true if `name` is a reserved word, for `type` and highlighting.
+pub fn is_reserved_word(name: &str) -> bool {
+    Keyword::from_bytes(name.as_bytes()).is_some()
 }
 
 /// Parses a whole string, e.g. the contents of `` `...` ``.
@@ -210,7 +224,7 @@ impl<'a> Parser<'a> {
             Token::Eof => true,
             Token::Op(Op::RParen | Op::DSemi | Op::SemiAmp) => true,
             Token::Word(word, _) => matches!(
-                keyword(word),
+                Keyword::from_word(word),
                 Some(
                     Keyword::Then
                         | Keyword::Else
@@ -278,13 +292,14 @@ impl<'a> Parser<'a> {
                 self.expect_op(Op::RParen)?;
                 Compound::Subshell(list)
             }
-            Token::Word(word, _) => match keyword(word) {
+            Token::Word(word, _) => match Keyword::from_word(word) {
                 Some(Keyword::If) => self.if_clause()?,
                 Some(Keyword::While) => self.while_clause(false)?,
                 Some(Keyword::Until) => self.while_clause(true)?,
                 Some(Keyword::For) => self.for_clause()?,
                 Some(Keyword::Case) => self.case_clause()?,
                 Some(Keyword::LBrace) => self.brace_group()?,
+                Some(Keyword::Function) => return self.function_keyword(),
                 Some(Keyword::In) | None => return self.simple_command(),
                 Some(_) => return Err(self.unexpected()),
             },
@@ -303,7 +318,7 @@ impl<'a> Parser<'a> {
         let aliases = self.lexer.aliases.clone();
         let (alias, after_alias) = match self.peek()? {
             // Reserved words are not aliases.
-            Token::Word(word, _) if keyword(word).is_some() => return Ok(false),
+            Token::Word(word, _) if Keyword::from_word(word).is_some() => return Ok(false),
             Token::Word(word, after_alias) => {
                 let Some(text) = word.literal() else {
                     return Ok(false);
@@ -383,7 +398,26 @@ impl<'a> Parser<'a> {
         Ok(Command::Simple(cmd))
     }
 
+    /// `name() body`, after the name.
     fn function_def(&mut self, name: Word) -> Result<Command, ParseError> {
+        self.next()?;
+        self.expect_op(Op::RParen)?;
+        self.function_body(name)
+    }
+
+    /// `function name body` or `function name() body` (Bash).
+    fn function_keyword(&mut self) -> Result<Command, ParseError> {
+        self.next()?;
+        let name = self.next_word()?;
+        if self.peek_op()? == Some(Op::LParen) {
+            return self.function_def(name);
+        }
+
+        self.function_body(name)
+    }
+
+    /// Checks the name and parses the body: a compound command.
+    fn function_body(&mut self, name: Word) -> Result<Command, ParseError> {
         let name = match name.literal() {
             Some(text) if find_byte(text, b'/').is_none() && find_byte(text, b'=').is_none() => {
                 let Ok(name) = str::from_utf8(text) else {
@@ -395,8 +429,6 @@ impl<'a> Parser<'a> {
             _ => return Err(self.lexer.syntax_error("invalid function name")),
         };
 
-        self.next()?;
-        self.expect_op(Op::RParen)?;
         self.skip_newlines()?;
 
         let body = self.command()?;
@@ -624,7 +656,7 @@ impl<'a> Parser<'a> {
 
     fn peek_keyword(&mut self) -> Result<Option<Keyword>, ParseError> {
         match self.peek()? {
-            Token::Word(word, _) => Ok(keyword(word)),
+            Token::Word(word, _) => Ok(Keyword::from_word(word)),
             _ => Ok(None),
         }
     }
@@ -790,6 +822,22 @@ mod tests {
 
         assert_eq!(redirects.len(), 1);
         assert!(matches!(first_command(&lists[7]), Command::FuncDef(..)));
+    }
+
+    #[test]
+    fn function_keyword() {
+        let lists = parse("function f { a; }\nfunction g() (b)\nfunction h\n{ c; }\n");
+        assert_eq!(lists.len(), 3);
+        for (list, expected) in lists.iter().zip(["f", "g", "h"]) {
+            let Command::FuncDef(name, _) = first_command(list) else {
+                panic!();
+            };
+
+            assert_eq!(name, expected);
+        }
+
+        parse_err("function f echo\n");
+        parse_err("function\n");
     }
 
     #[test]

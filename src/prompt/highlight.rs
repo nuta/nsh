@@ -14,6 +14,7 @@ use crate::cmdline::TokenKind;
 use crate::cmdline::TokenVec;
 use crate::cmdline::Word;
 use crate::complete::Env;
+use crate::parser;
 use crate::process;
 
 /// How a character of the line is drawn.
@@ -50,11 +51,6 @@ impl Style {
         }
     }
 }
-
-/// Every reserved word, wherever it appears as a command name.
-const RESERVED_WORDS: &[&str] = &[
-    "!", "{", "}", "case", "do", "done", "elif", "else", "esac", "fi", "for", "if", "in", "then", "until", "while",
-];
 
 pub struct Highlighter {
     /// Builtins, functions and aliases.
@@ -96,7 +92,7 @@ impl Highlighter {
                 TokenKind::Word(Word::Command) => self.command_word(&mut styles, token, text),
                 TokenKind::Word(Word::Prefix) => {
                     // A reserved word, or an assignment.
-                    if is_reserved(&token.content(text)) {
+                    if parser::is_reserved_word(&token.content(text)) {
                         fill(&mut styles, token.range.clone(), Style::Keyword);
                     } else {
                         segment_styles(&mut styles, token);
@@ -120,7 +116,7 @@ impl Highlighter {
         }
 
         let name = token.content(text);
-        let style = if is_reserved(&name) {
+        let style = if parser::is_reserved_word(&name) {
             Style::Keyword
         } else if self.exists(token, &name, text) {
             Style::Command
@@ -184,10 +180,6 @@ fn fill(styles: &mut [Style], range: Range<usize>, style: Style) {
     for i in range {
         styles[i] = style;
     }
-}
-
-fn is_reserved(name: &str) -> bool {
-    RESERVED_WORDS.contains(&name)
 }
 
 #[cfg(test)]

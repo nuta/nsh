@@ -223,6 +223,22 @@ describe("case", () => {
 });
 
 describe("functions", () => {
+    test("the function keyword", async () => {
+        const script = `
+            function f { echo "f $1"; }
+            function g() { echo g; }
+            function h
+            {
+                echo h
+            }
+            f a; g; h
+            echo function
+            type function
+        `;
+
+        await expectStdout(script, "f a\ng\nh\nfunction\nfunction is a shell keyword\n");
+    });
+
     test("arguments and return", async () => {
         const script = `
             f() { echo "$# $1"; return 3; }

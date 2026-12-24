@@ -11,14 +11,10 @@ use super::write_stdout_line;
 use crate::args::ArgParser;
 use crate::args::Opt;
 use crate::io::Utf8Lossy;
+use crate::parser;
 use crate::shell::DEFAULT_PATH;
 use crate::shell::Shell;
 use crate::shell::Unwind;
-
-const KEYWORDS: &[&str] = &[
-    "!", "{", "}", "case", "do", "done", "elif", "else", "esac", "fi", "for", "if", "in", "then",
-    "until", "while",
-];
 
 /// Describes what a command name refers to, as in `type`. If `verbose` is
 /// false, prints in the `command -v` format. Returns false if not found.
@@ -37,7 +33,7 @@ fn describe(shell: &Shell, name: &[u8], verbose: bool) -> bool {
         }
 
         // Keywords, functions, and builtins.
-        let kind = if KEYWORDS.contains(&name_str) {
+        let kind = if parser::is_reserved_word(name_str) {
             Some("a shell keyword")
         } else if shell.functions.contains_key(name_str) {
             Some("a function")
