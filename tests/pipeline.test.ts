@@ -302,6 +302,13 @@ describe("reading the script from stdin", () => {
             # A job is a process group.
             { sleep 5 & sleep 5; } & p=$!
             sleep 0.1; kill %1; wait $p; echo $?
+
+            # The rest of the group may take a moment to go away.
+            i=0
+            while [ $i -lt 20 ] && ps -A -o pgid= | grep -qw "$p"; do
+                sleep 0.1
+                i=$((i+1))
+            done
             ps -A -o pgid= | grep -cw "$p" || true
         `;
 
