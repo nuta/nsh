@@ -18,6 +18,7 @@ mod context;
 mod source;
 
 use crate::cmdline::Quote;
+use crate::lexer::Aliases;
 use crate::prompt::menu::MenuItem;
 use context::Context;
 use source::Source;
@@ -29,8 +30,22 @@ pub struct Env {
     pub path: Vec<u8>,
     pub builtins: Vec<String>,
     pub functions: Vec<String>,
-    pub aliases: Vec<String>,
+    pub aliases: Aliases,
     pub vars: Vec<String>,
+}
+
+impl Env {
+    /// Returns the command names which need no lookup in PATH: builtins,
+    /// functions and aliases.
+    pub fn command_names(&self) -> Vec<String> {
+        let mut names = self.builtins.clone();
+        names.extend_from_slice(&self.functions);
+        for name in self.aliases.keys() {
+            names.push(name.clone());
+        }
+
+        names
+    }
 }
 
 /// What to add after a completed name.
@@ -150,7 +165,7 @@ pub struct Completion {
 impl Completion {
     /// Completes the word before `cursor` in `line`.
     pub fn new(line: &[char], cursor: usize, env: &Env) -> Completion {
-        let ctx = Context::new(line, cursor);
+        let ctx = Context::new(line, cursor, &env.aliases);
 
         let mut candidates = Vec::new();
         if let Some(source) = Source::new(&ctx) {

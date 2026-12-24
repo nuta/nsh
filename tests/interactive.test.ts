@@ -360,6 +360,12 @@ describe("completion", () => {
         expect(await submit(session, "cd a\t; pwd")).toContain("/adir\n");
     });
 
+    test("an alias of cd completes only directories", async () => {
+        await using session = await startSession();
+        await session.command("mkdir adir; touch afile; alias a=cd");
+        expect(await submit(session, "a a\t; pwd")).toContain("/adir\n");
+    });
+
     test("quotes special characters", async () => {
         await using session = await startSession();
         await session.command("touch 'my file'");

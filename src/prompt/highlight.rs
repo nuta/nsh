@@ -67,16 +67,8 @@ pub struct Highlighter {
 
 impl Highlighter {
     pub fn new(env: &Env) -> Highlighter {
-        // Collect the names which need no lookup in PATH.
-        let mut names = HashSet::new();
-        for list in [&env.builtins, &env.functions, &env.aliases] {
-            for name in list {
-                names.insert(name.clone());
-            }
-        }
-
         Highlighter {
-            names,
+            names: HashSet::from_iter(env.command_names()),
             path: env.path.clone(),
             home: env.home.clone(),
             found: HashMap::new(),

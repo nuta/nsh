@@ -244,13 +244,10 @@ impl Shell {
         let path = self.get_var("PATH").unwrap_or(DEFAULT_PATH);
         env.path = path.to_vec();
         env.builtins = builtins::names();
+        env.aliases = self.aliases.clone();
 
         for name in self.functions.keys() {
             env.functions.push(name.clone());
-        }
-
-        for name in self.aliases.keys() {
-            env.aliases.push(name.clone());
         }
 
         for name in self.vars.keys() {

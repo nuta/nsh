@@ -120,6 +120,19 @@ impl TokenVec {
         Word::Command
     }
 
+    /// Returns the command name of the last command, if it has one.
+    pub fn command_name(&self) -> Option<&Token> {
+        for token in self.0.iter().rev() {
+            match token.kind {
+                TokenKind::Separator => return None,
+                TokenKind::Word(Word::Command) => return Some(token),
+                _ => {}
+            }
+        }
+
+        None
+    }
+
     /// Returns the command name and the arguments of the last command,
     /// unquoted. A word at the end of `line` is left out, as it may still be
     /// being typed.

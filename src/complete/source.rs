@@ -33,8 +33,7 @@ impl Source {
         match ctx.position {
             // A name with a slash is a path, not something in PATH.
             Position::Command if ctx.dir.is_empty() => Some(Source::Commands),
-            // The first argument of `cd`.
-            Position::Argument if ctx.words == ["cd"] => Some(Source::Dirs),
+            Position::Argument if ctx.is_cd_operand() => Some(Source::Dirs),
             Position::Command | Position::Argument | Position::RedirectTarget => Some(Source::Files),
             Position::Variable { .. } => Some(Source::Variables),
             Position::Unsupported => None,
@@ -55,9 +54,7 @@ impl Source {
 /// Builtins, functions, aliases and executables in PATH.
 fn list_commands(ctx: &Context, env: &Env) -> Vec<Candidate> {
     let mut candidates = Vec::new();
-    for names in [&env.builtins, &env.functions, &env.aliases] {
-        add_names(&mut candidates, names, &ctx.prefix, Suffix::Space);
-    }
+    add_names(&mut candidates, &env.command_names(), &ctx.prefix, Suffix::Space);
 
     for dir in io::split(&env.path, b':') {
         for (name, path) in read_dir(dir, &ctx.prefix) {
@@ -168,11 +165,14 @@ fn is_plain_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::process;
+    use std::rc::Rc;
 
     use super::*;
+    use crate::lexer::Aliases;
 
     /// A directory removed on drop.
     struct TempDir(PathBuf);
@@ -208,7 +208,7 @@ mod tests {
 
     fn run_on(source: Source, line: &str, env: &Env) -> Vec<(String, Suffix)> {
         let chars: Vec<char> = line.chars().collect();
-        let ctx = Context::new(&chars, chars.len());
+        let ctx = Context::new(&chars, chars.len(), &env.aliases);
         let mut out = source.candidates(&ctx, env);
         out.sort_by(|a, b| a.value.cmp(&b.value));
 
@@ -272,7 +272,7 @@ mod tests {
             path: format!("/nonexistent:{}", tmp.text()).into_bytes(),
             builtins: vec!["mybuiltin".to_string(), "other".to_string()],
             functions: vec!["myfunc".to_string()],
-            aliases: vec!["myalias".to_string()],
+            aliases: Rc::new(BTreeMap::from([("myalias".to_string(), b"echo".to_vec())])),
             ..Env::default()
         };
 
@@ -295,20 +295,20 @@ mod tests {
         };
 
         let chars: Vec<char> = "echo ${HO".chars().collect();
-        let ctx = Context::new(&chars, chars.len());
+        let ctx = Context::new(&chars, chars.len(), &env.aliases);
         let out = Source::Variables.candidates(&ctx, &env);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].suffix, Suffix::Brace);
 
         let chars: Vec<char> = "echo $HO".chars().collect();
-        let ctx = Context::new(&chars, chars.len());
+        let ctx = Context::new(&chars, chars.len(), &env.aliases);
         let out = Source::Variables.candidates(&ctx, &env);
         assert_eq!(out[0].suffix, Suffix::None);
     }
 
     fn source(text: &str) -> Option<Source> {
         let line: Vec<char> = text.chars().collect();
-        Source::new(&Context::new(&line, line.len()))
+        Source::new(&Context::new(&line, line.len(), &Aliases::default()))
     }
 
     #[test]
@@ -325,6 +325,9 @@ mod tests {
     fn cd_takes_a_directory() {
         assert_eq!(source("cd "), Some(Source::Dirs));
         assert_eq!(source("cd src/"), Some(Source::Dirs));
+
+        // Options come before the directory.
+        assert_eq!(source("cd -P "), Some(Source::Dirs));
 
         // Only the first argument.
         assert_eq!(source("cd src "), Some(Source::Files));

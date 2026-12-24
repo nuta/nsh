@@ -9,6 +9,7 @@ use crate::cmdline::Token;
 use crate::cmdline::TokenKind;
 use crate::cmdline::TokenVec;
 use crate::cmdline::Word;
+use crate::lexer::Aliases;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Position {
@@ -38,7 +39,7 @@ impl Position {
 pub struct Context {
     pub position: Position,
     /// The finished words of the simple command being typed, unquoted: the
-    /// command name and its arguments.
+    /// command name and its arguments. An alias is replaced with its value.
     pub words: Vec<String>,
     /// Where the text to replace starts. It ends at the cursor.
     pub replace_start: usize,
@@ -56,7 +57,7 @@ pub struct Context {
 
 impl Context {
     /// Analyzes `line` up to `cursor`.
-    pub fn new(line: &[char], cursor: usize) -> Context {
+    pub fn new(line: &[char], cursor: usize, aliases: &Aliases) -> Context {
         let end = cursor.min(line.len());
         let next = line.get(end).copied();
         let line = &line[..end];
@@ -65,7 +66,7 @@ impl Context {
         // Assume nothing is typed yet: a new word starts at the cursor.
         let mut ctx = Context {
             position: Position::new(tokens.next_word()),
-            words: tokens.finished_words(line),
+            words: Context::finished_words(line, aliases),
             replace_start: end,
             quote: Quote::None,
             dir: String::new(),
@@ -87,6 +88,50 @@ impl Context {
         }
 
         ctx
+    }
+
+    /// Returns the finished words of the last command in `line`, after
+    /// replacing its name with the alias value as the shell would.
+    fn finished_words(line: &[char], aliases: &Aliases) -> Vec<String> {
+        let mut line = line.to_vec();
+        let mut tokens = TokenVec::parse(&line);
+        let mut used = Vec::new();
+        while let Some(token) = tokens.command_name() {
+            // Look up the name as typed: a quoted name like `\ls` is not an alias.
+            let range = token.range.clone();
+            let name = String::from_iter(&line[range.clone()]);
+            let Some(value) = aliases.get(&name) else {
+                break;
+            };
+
+            // The name is still being typed, or the alias refers to itself.
+            if range.end == line.len() || used.contains(&name) {
+                break;
+            }
+
+            // The value may start with another alias: look again.
+            line.splice(range, String::from_utf8_lossy(value).chars());
+            tokens = TokenVec::parse(&line);
+            used.push(name);
+        }
+
+        tokens.finished_words(&line)
+    }
+
+    /// Returns true if the word being typed is the directory `cd` takes: its
+    /// first argument, not counting options like `-P`.
+    pub fn is_cd_operand(&self) -> bool {
+        let Some((name, args)) = self.words.split_first() else {
+            return false;
+        };
+
+        for arg in args {
+            if !arg.starts_with('-') {
+                return false;
+            }
+        }
+
+        name == "cd"
     }
 
     /// Sets the part to replace in `token`, the word being typed.
@@ -166,11 +211,23 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
     use super::*;
 
     fn at_end(text: &str) -> Context {
+        with_aliases(text, &[])
+    }
+
+    fn with_aliases(text: &str, aliases: &[(&str, &str)]) -> Context {
+        let mut map = BTreeMap::new();
+        for (name, value) in aliases {
+            map.insert(name.to_string(), value.as_bytes().to_vec());
+        }
+
         let line: Vec<char> = text.chars().collect();
-        Context::new(&line, line.len())
+        Context::new(&line, line.len(), &Rc::new(map))
     }
 
     #[test]
@@ -213,6 +270,40 @@ mod tests {
     fn words_skip_prefixes() {
         let ctx = at_end("A=1 cd src ");
         assert_eq!(ctx.words, ["cd", "src"]);
+    }
+
+    #[test]
+    fn words_have_aliases_replaced() {
+        let ctx = with_aliases("a sr", &[("a", "cd")]);
+        assert_eq!(ctx.words, ["cd"]);
+        // What to replace is still a position in the typed line.
+        assert_eq!(ctx.replace_start, 2);
+        assert_eq!(ctx.prefix, "sr");
+
+        assert_eq!(with_aliases("ls; X=1 a ", &[("a", "cd")]).words, ["cd"]);
+        assert_eq!(with_aliases("g x ", &[("g", "git log")]).words, ["git", "log", "x"]);
+        assert_eq!(with_aliases("a ", &[("a", "X=1 cd")]).words, ["cd"]);
+        assert_eq!(with_aliases("a ", &[("a", "ls; cd")]).words, ["cd"]);
+
+        // An alias of an alias.
+        assert_eq!(with_aliases("a ", &[("a", "b"), ("b", "cd")]).words, ["cd"]);
+    }
+
+    #[test]
+    fn aliases_which_are_not_replaced() {
+        // Aliases which refer to themselves or each other.
+        assert_eq!(with_aliases("ls ", &[("ls", "ls -G")]).words, ["ls", "-G"]);
+        assert_eq!(with_aliases("a ", &[("a", "b"), ("b", "a")]).words, ["a"]);
+
+        // Quoted names and arguments.
+        assert_eq!(with_aliases("\\a ", &[("a", "cd")]).words, ["a"]);
+        assert_eq!(with_aliases("'a' ", &[("a", "cd")]).words, ["a"]);
+        assert_eq!(with_aliases("echo a ", &[("a", "cd")]).words, ["echo", "a"]);
+
+        // The name is still being typed.
+        let ctx = with_aliases("a", &[("a", "cd x")]);
+        assert_eq!(ctx.position, Position::Command);
+        assert!(ctx.words.is_empty());
     }
 
     #[test]
@@ -360,12 +451,12 @@ mod tests {
     #[test]
     fn only_the_text_before_the_cursor_counts() {
         let line: Vec<char> = "echo abc def".chars().collect();
-        let ctx = Context::new(&line, 6);
+        let ctx = Context::new(&line, 6, &Aliases::default());
         assert_eq!(ctx.prefix, "a");
         assert_eq!(ctx.replace_start, 5);
 
         // The cursor beyond the end is clamped.
-        let ctx = Context::new(&line, 100);
+        let ctx = Context::new(&line, 100, &Aliases::default());
         assert_eq!(ctx.prefix, "def");
     }
 }
