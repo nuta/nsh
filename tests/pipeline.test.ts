@@ -191,6 +191,30 @@ describe("background jobs", () => {
         await expectStdout(script, "b\na\ndone\n");
     });
 
+    test("wait -n returns the status of the next job to finish", async () => {
+        const script = `
+            (sleep 0.3; exit 3) & (sleep 0.05; exit 5) &
+            wait -n; echo $?
+            wait -n; echo $?
+            wait -n; echo $?
+
+            # Finished ones first, by job number. Each is reported once.
+            (exit 2) & (exit 4) & sleep 0.1
+            wait -n; echo $?
+            wait -n; echo $?
+
+            # Only the given jobs.
+            (sleep 0.2; exit 7) & pid=$!
+            (exit 9) &
+            wait -n $pid; echo $?
+            wait -n %+; echo $?
+            wait -n 12345; echo $?
+        `;
+
+        const result = await expectStdout(script, "5\n3\n127\n2\n4\n7\n9\n127\n");
+        expect(result.stderr).toContain("wait: 12345: job not found");
+    });
+
     test("current and previous job specs", async () => {
         const script = `
             (exit 3) & (exit 4) & sleep 0.1

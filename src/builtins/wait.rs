@@ -1,10 +1,11 @@
-//! `wait`.
+//! `wait [-n] [id...]`. `-n` is from Bash.
 use std::io::ErrorKind;
 use std::str;
 
 use super::error;
 use super::invalid_option;
 use crate::args::ArgParser;
+use crate::args::Opt;
 use crate::io;
 use crate::job::State;
 use crate::shell::Shell;
@@ -81,6 +82,79 @@ fn wait_all(shell: &mut Shell) -> i32 {
     0
 }
 
+/// `wait -n`: waits until one of the jobs of the operands (any job if
+/// there are none) finishes, removes it, and returns its status: 127 if
+/// there is none.
+fn wait_next(shell: &mut Shell, operands: &[Vec<u8>]) -> i32 {
+    // The numbers of the jobs to wait for. A finished job no longer in the
+    // job list is not waited for.
+    let mut ids = Vec::new();
+    for arg in operands {
+        let Some(pids) = resolve_operand(shell, arg) else {
+            continue;
+        };
+
+        for job in &shell.jobs {
+            for process in &job.processes {
+                if pids.contains(&process.pid) && !ids.contains(&job.id) {
+                    ids.push(job.id);
+                }
+            }
+        }
+    }
+
+    if !operands.is_empty() && ids.is_empty() {
+        return 127;
+    }
+
+    // With job control, do not wait for a stopped job: it would be forever.
+    let control = shell.is_job_control_active();
+    let flags = if control { libc::WUNTRACED } else { 0 };
+    loop {
+        // Look for a finished job, and whether any is left to wait for.
+        // Collect all the finished ones first so that the lowest job number
+        // wins, not whichever the kernel reports first.
+        shell.reap_jobs();
+        let mut waiting = false;
+        for index in 0..shell.jobs.len() {
+            let job = &shell.jobs[index];
+            if !ids.is_empty() && !ids.contains(&job.id) {
+                continue;
+            }
+
+            let state = job.state();
+            if state.is_finished() {
+                shell.jobs.remove(index);
+                return state.status().unwrap_or(0);
+            }
+
+            if !(control && state.is_stopped()) {
+                waiting = true;
+            }
+        }
+
+        if !waiting {
+            return 127;
+        }
+
+        if let Some(sig) = interrupting_signal(shell) {
+            return 128 + sig;
+        }
+
+        // Wait for any child, and look again.
+        let mut status = 0;
+        let pid = unsafe { libc::waitpid(-1, &mut status, flags) };
+        if pid > 0 {
+            shell.record_state(pid, State::from_wait(status));
+            continue;
+        }
+
+        if io::last_error().kind() != ErrorKind::Interrupted {
+            return 127;
+        }
+    }
+}
+
 /// Returns the processes to wait for: a job ID (`%1`) or a process ID.
 fn resolve_operand(shell: &Shell, arg: &[u8]) -> Option<Vec<i32>> {
     if arg.first() == Some(&b'%') {
@@ -116,14 +190,21 @@ fn resolve_operand(shell: &Shell, arg: &[u8]) -> Option<Vec<i32>> {
 }
 
 pub fn wait(shell: &mut Shell, argv: &[Vec<u8>]) -> Result<i32, Unwind> {
-    // No options, but `--` is accepted.
+    let mut next = false;
     let mut parser = ArgParser::new(argv);
-    if let Some(opt) = parser.next() {
-        return Ok(invalid_option("wait", opt));
+    while let Some(opt) = parser.next() {
+        match opt {
+            Opt::Minus(b'n') => next = true,
+            _ => return Ok(invalid_option("wait", opt)),
+        }
     }
 
     shell.drop_inherited_jobs();
     let operands = parser.operands();
+    if next {
+        return Ok(wait_next(shell, operands));
+    }
+
     if operands.is_empty() {
         return Ok(wait_all(shell));
     }
