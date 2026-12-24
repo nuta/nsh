@@ -267,14 +267,41 @@ impl<'a> Parser<'a> {
             bang = true;
         }
 
-        let mut commands = vec![self.command()?];
-        while self.peek_op()? == Some(Op::Pipe) {
+        let mut commands = Vec::new();
+        loop {
+            let mut command = self.command()?;
+            let op = self.peek_op()?;
+            if op == Some(Op::PipeAmp) {
+                self.redirect_stderr(&mut command)?;
+            }
+
+            commands.push(command);
+            if op != Some(Op::Pipe) && op != Some(Op::PipeAmp) {
+                break;
+            }
+
             self.next()?;
             self.skip_newlines()?;
-            commands.push(self.command()?);
         }
 
         Ok(Pipeline { bang, commands })
+    }
+
+    /// Adds `2>&1` after the redirections of a command, for `|&`.
+    fn redirect_stderr(&mut self, command: &mut Command) -> Result<(), ParseError> {
+        let redirect = Redirect {
+            fd: Some(2),
+            op: RedirOp::DupOutput,
+            target: RedirTarget::Word(Word::from_literal(b"1")),
+        };
+
+        match command {
+            Command::Simple(cmd) => cmd.redirects.push(redirect),
+            Command::Compound(_, redirects, _) => redirects.push(redirect),
+            Command::FuncDef(..) => return Err(self.unexpected()),
+        }
+
+        Ok(())
     }
 
     fn command(&mut self) -> Result<Command, ParseError> {
@@ -838,6 +865,31 @@ mod tests {
 
         parse_err("function f echo\n");
         parse_err("function\n");
+    }
+
+    #[test]
+    fn pipe_amp_adds_a_redirect() {
+        let lists = parse("a >f |& { b; } |& c\n");
+        let pipeline = &lists[0][0].and_or.first;
+        let Command::Simple(cmd) = &pipeline.commands[0] else {
+            panic!();
+        };
+
+        // `2>&1` comes after the command's own redirections.
+        assert_eq!(cmd.redirects.len(), 2);
+        assert_eq!(cmd.redirects[1].fd, Some(2));
+        assert_eq!(cmd.redirects[1].op, RedirOp::DupOutput);
+        let Command::Compound(_, redirects, _) = &pipeline.commands[1] else {
+            panic!();
+        };
+
+        assert_eq!(redirects.len(), 1);
+        let Command::Simple(cmd) = &pipeline.commands[2] else {
+            panic!();
+        };
+
+        assert!(cmd.redirects.is_empty());
+        parse_err("f() { :; } |& cat\n");
     }
 
     #[test]

@@ -66,7 +66,7 @@ pub enum ParamOp {
 }
 
 impl Word {
-    #[cfg(test)]
+    /// A plain unquoted word, like the `1` of the `2>&1` added by `|&`.
     pub fn from_literal(text: &[u8]) -> Word {
         Word {
             parts: vec![WordPart::Literal(text.to_vec())],

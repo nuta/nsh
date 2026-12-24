@@ -39,6 +39,8 @@ pub enum Op {
     AndIf,
     /// `|`
     Pipe,
+    /// `|&` (Bash): `|` with `2>&1`.
+    PipeAmp,
     /// `||`
     OrIf,
     /// `(`
@@ -76,6 +78,7 @@ impl Op {
             Op::Amp => "&",
             Op::AndIf => "&&",
             Op::Pipe => "|",
+            Op::PipeAmp => "|&",
             Op::OrIf => "||",
             Op::LParen => "(",
             Op::RParen => ")",
@@ -377,6 +380,7 @@ impl Lexer {
             (b'&', Some(b'&')) => (Op::AndIf, true),
             (b'&', _) => (Op::Amp, false),
             (b'|', Some(b'|')) => (Op::OrIf, true),
+            (b'|', Some(b'&')) => (Op::PipeAmp, true),
             (b'|', _) => (Op::Pipe, false),
             (b';', Some(b';')) => (Op::DSemi, true),
             (b';', Some(b'&')) => (Op::SemiAmp, true),
@@ -1337,6 +1341,21 @@ mod tests {
                 lit("y"),
                 Token::Op(Op::DLess),
                 lit("z"),
+                Token::Newline,
+            ]
+        );
+    }
+
+    #[test]
+    fn pipe_amp_operator() {
+        assert_eq!(
+            tokens("a |& b | c\n"),
+            vec![
+                lit("a"),
+                Token::Op(Op::PipeAmp),
+                lit("b"),
+                Token::Op(Op::Pipe),
+                lit("c"),
                 Token::Newline,
             ]
         );

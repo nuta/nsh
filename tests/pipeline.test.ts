@@ -3,6 +3,18 @@ import { describe, expect, test } from "bun:test";
 import { expectStdout, run } from "./helpers/shell";
 
 describe("pipelines", () => {
+    test("|& also pipes stderr", async () => {
+        const script = `
+            { echo out; echo err >&2; } |& cat
+            echo hidden 2>/dev/null |& cat
+            f() { echo ferr >&2; }; f |& sed s/^/got:/
+            echo a |&
+            cat
+        `;
+
+        await expectStdout(script, "out\nerr\nhidden\ngot:ferr\na\n");
+    });
+
     test("connects commands", async () => {
         await expectStdout("echo hello | tr a-z A-Z | rev", "OLLEH\n");
     });
