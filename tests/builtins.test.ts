@@ -21,6 +21,20 @@ describe("echo", () => {
 
         await expectStdout(script, "a\tb\ncd\n");
     });
+
+    test("-e, -E, and combined options", async () => {
+        const script = `
+            echo -e 'a\\tb'
+            echo -E 'a\\tb'
+            echo -nE 'c\\n'; echo
+            echo -E -e 'd\\te'
+            echo -x - -- -n
+            echo -n -e
+            echo f
+        `;
+
+        await expectStdout(script, "a\tb\na\\tb\nc\\n\nd\te\n-x - -- -n\nf\n");
+    });
 });
 
 describe("write errors", () => {
