@@ -44,6 +44,8 @@ const SPECIAL: &[(&str, Builtin)] = &[
     ("readonly", vars::readonly),
     ("return", control::do_return),
     ("set", set::set),
+    // Not special in POSIX, but it behaves exactly like `.`, as in Bash.
+    ("source", eval::dot),
     ("shift", set::shift),
     ("times", times::times),
     ("trap", trap::trap),

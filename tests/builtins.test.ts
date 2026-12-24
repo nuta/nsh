@@ -671,6 +671,21 @@ describe("eval and .", () => {
             files: { "lib.sh": "echo $1 $2; msg=hello\n" },
         });
     });
+
+    test("source is an alias of .", async () => {
+        const script = `
+            source ./lib.sh c
+            echo $msg
+            source ./missing.sh
+            echo unreachable
+        `;
+
+        const result = await expectStdout(script, "c\nhello\n", {
+            status: 1,
+            files: { "lib.sh": "echo $1; msg=hello\n" },
+        });
+        expect(result.stderr).toContain("source: ./missing.sh: ");
+    });
 });
 
 describe("exit and exec", () => {

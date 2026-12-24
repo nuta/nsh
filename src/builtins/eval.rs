@@ -1,4 +1,4 @@
-//! `eval`, `.`, and `exec`.
+//! `eval`, `.` (and its alias `source`), and `exec`.
 use std::ffi::OsStr;
 use std::fs;
 use std::mem;
@@ -46,21 +46,23 @@ fn find_script(shell: &Shell, name: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// `.` and `source` (a Bash alias, also in busybox ash and mksh).
 pub fn dot(shell: &mut Shell, argv: &[Vec<u8>]) -> Result<i32, Unwind> {
+    // Errors name the builtin as invoked: `.` or `source`.
+    let cmd = String::from_utf8_lossy(&argv[0]);
+
     // Utility Syntax Guideline 10: `--` ends options.
     let mut index = 1;
-    if let Some(arg) = argv.get(index) {
-        if arg.as_slice() == b"--" {
-            index += 1;
-        }
+    if argv.len() > 1 && argv[1] == b"--" {
+        index = 2;
     }
 
     let Some(name) = argv.get(index) else {
-        return special_builtin_error(shell, ".", "missing file name");
+        return special_builtin_error(shell, &cmd, "missing file name");
     };
 
     let Some(path) = find_script(shell, name) else {
-        error(".", format_args!("{}: file not found", io::Utf8Lossy(name)));
+        error(&cmd, format_args!("{}: file not found", io::Utf8Lossy(name)));
         shell.status = 1;
         return Err(Unwind::Error);
     };
@@ -69,10 +71,8 @@ pub fn dot(shell: &mut Shell, argv: &[Vec<u8>]) -> Result<i32, Unwind> {
         Ok(text) => text,
         Err(err) => {
             let errno = err.raw_os_error().unwrap_or(0);
-            error(
-                ".",
-                format_args!("{}: {}", io::Utf8Lossy(&path), io::strerror(errno)),
-            );
+            let message = io::strerror(errno);
+            error(&cmd, format_args!("{}: {}", io::Utf8Lossy(&path), message));
             shell.status = 1;
             return Err(Unwind::Error);
         }
