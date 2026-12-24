@@ -89,6 +89,23 @@ describe("parameter expansion", () => {
         await expectStdout(script, "b a x 'q'\n");
     });
 
+    test("substrings", async () => {
+        const script = `
+            x=héllo i=1
+            echo "[\${x:1}] [\${x:1:2}] [\${x: -2}] [\${x:(-3):2}] [\${x:1:-1}]"
+            echo "[\${x:9}] [\${x:0:100}] [\${x: -9}] [\${x:i+1:i}] [\${unset:1}]"
+            set -- a b c d
+            echo "\${@:2}" "|" "\${@:1:2}" "|" "\${@: -1}" "|" "\${*:2:2}"
+            for a in "\${@:2:2}"; do echo "<$a>"; done
+            echo "\${x:3:-3}"
+            echo unreachable
+        `;
+
+        const expected = "[éllo] [él] [lo] [ll] [éll]\n[] [héllo] [] [l] []\nb c d | a b | d | b c\n<b>\n<c>\n";
+        const result = await expectStdout(script, expected, { status: 2 });
+        expect(result.stderr).toContain("substring expression < 0");
+    });
+
     test("special parameters", async () => {
         const script = `
             echo $# $1 $2 \${3}

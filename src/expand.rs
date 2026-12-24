@@ -8,6 +8,7 @@
 //! - quote removal is just taking the bytes.
 use std::fmt;
 use std::mem;
+use std::ops::Range;
 use std::str;
 
 use nix::unistd::User;
@@ -411,13 +412,8 @@ impl<'a> Expander<'a> {
                 self.push(&output, kind);
             }
             WordPart::Arith(expr) => {
-                let mut expander = Expander::new(self.shell);
-                expander.expand_parts(&expr.parts, true, Kind::Quoted)?;
-                let text = join_fields(expander.fields);
-                match arith::eval(self.shell, &text) {
-                    Ok(value) => self.push(value.to_string().as_bytes(), kind),
-                    Err(err) => return Err(expansion_error(self.shell, err)),
-                }
+                let value = self.eval_arith(expr)?;
+                self.push(value.to_string().as_bytes(), kind);
             }
         }
 
@@ -567,9 +563,75 @@ impl<'a> Expander<'a> {
                 let result = remove_pattern(param.op, &pattern, &value);
                 self.push(result, kind);
             }
+            ParamOp::Substring => {
+                // Copy the value: evaluating the offsets needs the shell.
+                let value = match value {
+                    Some(value) => Some(value.into_owned()),
+                    None => None,
+                };
+
+                return self.expand_substring(param, value, quoted);
+            }
         }
 
         Ok(())
+    }
+
+    /// `${x:offset:length}`. `${@:offset:length}` slices the positional
+    /// parameters, where 0 is `$0`.
+    fn expand_substring(
+        &mut self,
+        param: &Param,
+        value: Option<Vec<u8>>,
+        quoted: bool,
+    ) -> Result<(), Unwind> {
+        let offset = self.eval_arith(&param.word)?;
+        let mut length = None;
+        if let Some(word) = &param.second {
+            length = Some(self.eval_arith(word)?);
+        }
+
+        let name = param.name.as_str();
+        if name == "@" || name == "*" {
+            let mut all = vec![self.shell.arg0.clone()];
+            all.extend_from_slice(&self.shell.args);
+            let Some(range) = slice_range(all.len(), offset, length) else {
+                return Err(expansion_error(self.shell, "substring expression < 0"));
+            };
+
+            self.expand_list(&all[range], name == "@", quoted);
+            return Ok(());
+        }
+
+        let value = match value {
+            Some(value) => value,
+            None => {
+                self.check_unset(name)?;
+                Vec::new()
+            }
+        };
+
+        // Offsets count characters, not bytes.
+        let mut starts = char_starts(&value);
+        let Some(range) = slice_range(starts.len(), offset, length) else {
+            return Err(expansion_error(self.shell, "substring expression < 0"));
+        };
+
+        starts.push(value.len());
+        let kind = if quoted { Kind::Quoted } else { Kind::Expanded };
+        self.push(&value[starts[range.start]..starts[range.end]], kind);
+        Ok(())
+    }
+
+    /// Evaluates the expression of `$((...))` or `${x:offset}`.
+    fn eval_arith(&mut self, expr: &Word) -> Result<i64, Unwind> {
+        let mut expander = Expander::new(self.shell);
+        expander.expand_parts(&expr.parts, true, Kind::Quoted)?;
+        let text = join_fields(expander.fields);
+        match arith::eval(self.shell, &text) {
+            Ok(value) => Ok(value),
+            Err(err) => Err(expansion_error(self.shell, err)),
+        }
     }
 
     /// `$@`, `$*`, `"$@"`, and `"$*"`.
@@ -664,6 +726,47 @@ fn remove_pattern<'a>(op: ParamOp, pattern: &[u8], value: &'a [u8]) -> &'a [u8] 
             }
         }
     }
+}
+
+/// Returns the range of `${x:offset:length}` in `count` items. A negative
+/// offset counts from the end, and a negative length is where it ends from
+/// the end. Returns None if the end is before the start.
+fn slice_range(count: usize, offset: i64, length: Option<i64>) -> Option<Range<usize>> {
+    let count = count as i64;
+    let mut start = offset;
+    if start < 0 {
+        start += count;
+    }
+
+    // Out of range: nothing.
+    if start < 0 || start > count {
+        return Some(0..0);
+    }
+
+    let end = match length {
+        None => count,
+        Some(length) if length < 0 => count + length,
+        Some(length) => start.saturating_add(length).min(count),
+    };
+
+    if end < start {
+        return None;
+    }
+
+    Some(start as usize..end as usize)
+}
+
+/// Returns the byte offsets where UTF-8 characters start.
+fn char_starts(text: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    for (i, b) in text.iter().enumerate() {
+        // Skip continuation bytes.
+        if *b & 0xc0 != 0x80 {
+            starts.push(i);
+        }
+    }
+
+    starts
 }
 
 /// Counts UTF-8 characters.

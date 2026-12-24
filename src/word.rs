@@ -39,6 +39,8 @@ pub struct Param {
     /// `:` in `${x:-word}`: treat an empty value as unset.
     pub colon: bool,
     pub word: Word,
+    /// The length in `${x:offset:length}`.
+    pub second: Option<Word>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +65,8 @@ pub enum ParamOp {
     RemoveSmallestPrefix,
     /// `${x##word}`
     RemoveLargestPrefix,
+    /// `${x:offset}` and `${x:offset:length}` (Bash). `word` is the offset.
+    Substring,
 }
 
 impl Word {

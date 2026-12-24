@@ -635,6 +635,7 @@ impl Lexer {
                 op: ParamOp::Length,
                 colon: false,
                 word: Word::default(),
+                second: None,
             });
         }
 
@@ -658,6 +659,25 @@ impl Lexer {
             };
 
             c = next;
+
+            // `${x:offset}` and `${x:offset:length}`.
+            if !matches!(c, b'-' | b'=' | b'?' | b'+') {
+                let offset = self.scan_param_word(in_dq, false, b':')?;
+                let mut length = None;
+                if self.peek() == Some(b':') {
+                    self.bump();
+                    length = Some(self.scan_param_word(in_dq, false, b'}')?);
+                }
+
+                self.bump();
+                return Ok(Param {
+                    name,
+                    op: ParamOp::Substring,
+                    colon: false,
+                    word: offset,
+                    second: length,
+                });
+            }
         }
 
         let op = match c {
@@ -687,13 +707,14 @@ impl Lexer {
         // Single quotes in a pattern are quotes even inside double quotes.
         let is_pattern = matches!(c, b'%' | b'#');
         self.bump();
-        let word = self.scan_param_word(in_dq, is_pattern)?;
+        let word = self.scan_param_word(in_dq, is_pattern, b'}')?;
         self.bump();
         Ok(Param {
             name,
             op,
             colon,
             word,
+            second: None,
         })
     }
 
@@ -742,13 +763,23 @@ impl Lexer {
         Err(self.syntax_error("invalid parameter expansion"))
     }
 
-    /// Scans the word in `${x:-word}` until the closing `}`.
-    fn scan_param_word(&mut self, in_dq: bool, is_pattern: bool) -> Result<Word, ParseError> {
+    /// Scans the word in `${x:-word}` until the closing `}`, or until `stop`
+    /// (like the `:` in `${x:offset:length}`).
+    fn scan_param_word(
+        &mut self,
+        in_dq: bool,
+        is_pattern: bool,
+        stop: u8,
+    ) -> Result<Word, ParseError> {
         let mut parts = Vec::new();
         loop {
             let Some(c) = self.peek() else {
                 return Err(ParseError::Incomplete);
             };
+
+            if c == stop {
+                break;
+            }
 
             match c {
                 b'}' => break,
@@ -1268,6 +1299,7 @@ fn plain_param(name: String) -> Param {
         op: ParamOp::Plain,
         colon: false,
         word: Word::default(),
+        second: None,
     }
 }
 
@@ -1446,6 +1478,29 @@ mod tests {
         assert_eq!(param.op, ParamOp::Default);
         assert!(param.colon);
         assert_eq!(param.word, Word::from_literal(b"a b"));
+    }
+
+    #[test]
+    fn substring_params() {
+        let toks = tokens("${x:1} ${x: -2:n}");
+        let mut params = Vec::new();
+        for tok in &toks {
+            let Token::Word(word, _) = tok else {
+                panic!();
+            };
+
+            let WordPart::Param(param) = &word.parts[0] else {
+                panic!();
+            };
+
+            params.push(param.clone());
+        }
+
+        assert_eq!(params[0].op, ParamOp::Substring);
+        assert_eq!(params[0].word, Word::from_literal(b"1"));
+        assert_eq!(params[0].second, None);
+        assert_eq!(params[1].word, Word::from_literal(b" -2"));
+        assert_eq!(params[1].second, Some(Word::from_literal(b"n")));
     }
 
     #[test]
