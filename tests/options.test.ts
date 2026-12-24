@@ -288,6 +288,11 @@ describe("command line options", () => {
         expect(result.stderr).toContain("--nope: invalid option");
         expect(result.status).toBe(2);
     });
+
+    test("a script that cannot be read", async () => {
+        await expectStdout(`${NSH_BIN} ./nosuch 2>/dev/null; echo $?`, "127\n");
+        await expectStdout(`mkdir d; ${NSH_BIN} ./d 2>/dev/null; echo $?`, "126\n");
+    });
 });
 
 describe("PS4", () => {

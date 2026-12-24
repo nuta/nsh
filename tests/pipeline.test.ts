@@ -113,6 +113,24 @@ describe("pipelines", () => {
 
         await expectStdout(script, "script a\n", { files: { s: "echo script $1\n" } });
     });
+
+    test("an empty command name is not found", async () => {
+        const script = `
+            ''
+            echo $?
+        `;
+
+        const result = await expectStdout(script, "127\n");
+        expect(result.stderr).toContain(": command not found");
+    });
+
+    test("a binary file is not run as a script", async () => {
+        const script = "chmod +x bin script; ./bin; echo $?; ./script";
+        const result = await expectStdout(script, "126\nscript\n", {
+            files: { bin: "\x7fELF\0\necho no\n", script: "echo script\n" },
+        });
+        expect(result.stderr).toContain("cannot execute binary file");
+    });
 });
 
 describe("background jobs", () => {
