@@ -39,7 +39,8 @@ pub struct Param {
     /// `:` in `${x:-word}`: treat an empty value as unset.
     pub colon: bool,
     pub word: Word,
-    /// The length in `${x:offset:length}`.
+    /// The length in `${x:offset:length}`, or the replacement in
+    /// `${x/pattern/replacement}`.
     pub second: Option<Word>,
 }
 
@@ -67,6 +68,14 @@ pub enum ParamOp {
     RemoveLargestPrefix,
     /// `${x:offset}` and `${x:offset:length}` (Bash). `word` is the offset.
     Substring,
+    /// `${x/pattern/replacement}` (Bash): the first match.
+    Replace,
+    /// `${x//pattern/replacement}`: all matches.
+    ReplaceAll,
+    /// `${x/#pattern/replacement}`: a match at the start.
+    ReplacePrefix,
+    /// `${x/%pattern/replacement}`: a match at the end.
+    ReplaceSuffix,
 }
 
 impl Word {

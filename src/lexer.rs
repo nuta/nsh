@@ -680,6 +680,37 @@ impl Lexer {
             }
         }
 
+        // `${x/pattern/replacement}` and the `//`, `/#`, and `/%` forms.
+        if c == b'/' && !colon {
+            self.bump();
+            let op = match self.peek() {
+                Some(b'/') => ParamOp::ReplaceAll,
+                Some(b'#') => ParamOp::ReplacePrefix,
+                Some(b'%') => ParamOp::ReplaceSuffix,
+                _ => ParamOp::Replace,
+            };
+
+            if op != ParamOp::Replace {
+                self.bump();
+            }
+
+            let pattern = self.scan_param_word(in_dq, true, b'/')?;
+            let mut replacement = None;
+            if self.peek() == Some(b'/') {
+                self.bump();
+                replacement = Some(self.scan_param_word(in_dq, false, b'}')?);
+            }
+
+            self.bump();
+            return Ok(Param {
+                name,
+                op,
+                colon: false,
+                word: pattern,
+                second: replacement,
+            });
+        }
+
         let op = match c {
             b'-' => ParamOp::Default,
             b'=' => ParamOp::Assign,
@@ -1478,6 +1509,32 @@ mod tests {
         assert_eq!(param.op, ParamOp::Default);
         assert!(param.colon);
         assert_eq!(param.word, Word::from_literal(b"a b"));
+    }
+
+    #[test]
+    fn replace_params() {
+        let toks = tokens("${x/a/b} ${x//a} ${x/#a/} ${x/%a\\/b/c}");
+        let mut params = Vec::new();
+        for tok in &toks {
+            let Token::Word(word, _) = tok else {
+                panic!();
+            };
+
+            let WordPart::Param(param) = &word.parts[0] else {
+                panic!();
+            };
+
+            params.push(param.clone());
+        }
+
+        assert_eq!(params[0].op, ParamOp::Replace);
+        assert_eq!(params[0].second, Some(Word::from_literal(b"b")));
+        assert_eq!(params[1].op, ParamOp::ReplaceAll);
+        assert_eq!(params[1].second, None);
+        assert_eq!(params[2].op, ParamOp::ReplacePrefix);
+        assert_eq!(params[2].second, Some(Word::default()));
+        assert_eq!(params[3].op, ParamOp::ReplaceSuffix);
+        assert_eq!(params[3].second, Some(Word::from_literal(b"c")));
     }
 
     #[test]

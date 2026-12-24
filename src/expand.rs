@@ -538,7 +538,11 @@ impl<'a> Expander<'a> {
             ParamOp::RemoveSmallestSuffix
             | ParamOp::RemoveLargestSuffix
             | ParamOp::RemoveSmallestPrefix
-            | ParamOp::RemoveLargestPrefix => {
+            | ParamOp::RemoveLargestPrefix
+            | ParamOp::Replace
+            | ParamOp::ReplaceAll
+            | ParamOp::ReplacePrefix
+            | ParamOp::ReplaceSuffix => {
                 let value = match value {
                     Some(value) => value.into_owned(),
                     None => {
@@ -547,21 +551,26 @@ impl<'a> Expander<'a> {
                     }
                 };
 
+                // Removal is a replacement with nothing.
                 let pattern = expand_pattern(self.shell, &param.word)?;
+                let mut replacement = Vec::new();
+                if let Some(word) = &param.second {
+                    replacement = self.expand_text(word)?;
+                }
 
-                // `${@#pattern}` removes the pattern from each argument.
+                // `${@#pattern}` applies to each argument.
                 if is_at {
                     let mut args = Vec::new();
                     for arg in &self.shell.args {
-                        args.push(remove_pattern(param.op, &pattern, arg).to_vec());
+                        args.push(replace_pattern(param.op, &pattern, &replacement, arg));
                     }
 
                     self.expand_list(&args, name == "@", quoted);
                     return Ok(());
                 }
 
-                let result = remove_pattern(param.op, &pattern, &value);
-                self.push(result, kind);
+                let result = replace_pattern(param.op, &pattern, &replacement, &value);
+                self.push(&result, kind);
             }
             ParamOp::Substring => {
                 // Copy the value: evaluating the offsets needs the shell.
@@ -709,23 +718,69 @@ fn is_lone_at(parts: &[WordPart]) -> bool {
     }
 }
 
-fn remove_pattern<'a>(op: ParamOp, pattern: &[u8], value: &'a [u8]) -> &'a [u8] {
-    match op {
-        ParamOp::RemoveSmallestSuffix | ParamOp::RemoveLargestSuffix => {
-            let longest = op == ParamOp::RemoveLargestSuffix;
-            match pattern::match_suffix(pattern, value, longest) {
-                Some(start) => &value[..start],
-                None => value,
+/// Replaces the pattern in `value` for `${x#pattern}`, `${x/pattern/rep}`,
+/// and so on. The removal operators replace with nothing.
+fn replace_pattern(op: ParamOp, pattern: &[u8], replacement: &[u8], value: &[u8]) -> Vec<u8> {
+    // The part of `value` that matches, if any.
+    let found = match op {
+        ParamOp::RemoveSmallestPrefix | ParamOp::RemoveLargestPrefix | ParamOp::ReplacePrefix => {
+            let longest = op != ParamOp::RemoveSmallestPrefix;
+            match pattern::match_prefix(pattern, value, longest) {
+                Some(len) => Some(0..len),
+                None => None,
             }
         }
-        _ => {
-            let longest = op == ParamOp::RemoveLargestPrefix;
-            match pattern::match_prefix(pattern, value, longest) {
-                Some(len) => &value[len..],
-                None => value,
+        ParamOp::RemoveSmallestSuffix | ParamOp::RemoveLargestSuffix | ParamOp::ReplaceSuffix => {
+            let longest = op != ParamOp::RemoveSmallestSuffix;
+            match pattern::match_suffix(pattern, value, longest) {
+                Some(start) => Some(start..value.len()),
+                None => None,
             }
+        }
+        _ => return replace_anywhere(pattern, replacement, value, op == ParamOp::ReplaceAll),
+    };
+
+    let Some(found) = found else {
+        return value.to_vec();
+    };
+
+    let mut result = value[..found.start].to_vec();
+    result.extend_from_slice(replacement);
+    result.extend_from_slice(&value[found.end..]);
+    result
+}
+
+/// `${x/pattern/rep}` and `${x//pattern/rep}`: replaces the longest match
+/// at the first position where it matches, or at every such position.
+fn replace_anywhere(pattern: &[u8], replacement: &[u8], value: &[u8], all: bool) -> Vec<u8> {
+    // An empty pattern matches nothing, as in Bash.
+    if pattern.is_empty() {
+        return value.to_vec();
+    }
+
+    let mut result = Vec::new();
+    let mut pos = 0;
+    while pos < value.len() {
+        // An empty match doesn't count, or it would match everywhere.
+        let len = match pattern::match_prefix(pattern, &value[pos..], true) {
+            Some(len) if len > 0 => len,
+            _ => {
+                let char_len = pattern::char_len(&value[pos..]);
+                result.extend_from_slice(&value[pos..pos + char_len]);
+                pos += char_len;
+                continue;
+            }
+        };
+
+        result.extend_from_slice(replacement);
+        pos += len;
+        if !all {
+            break;
         }
     }
+
+    result.extend_from_slice(&value[pos..]);
+    result
 }
 
 /// Returns the range of `${x:offset:length}` in `count` items. A negative

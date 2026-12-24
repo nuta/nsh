@@ -106,6 +106,30 @@ describe("parameter expansion", () => {
         expect(result.stderr).toContain("substring expression < 0");
     });
 
+    test("pattern replacement", async () => {
+        const script = `
+            x=héllo.hé
+            echo "\${x/é/E} \${x//é/E} \${x/#hé/X} \${x/%hé/X} \${x/z/q} \${x/?/_}"
+            echo "\${x/l*/} \${x//l} \${x//[le]/-} [\${x//}] \${x/#/<} \${x/%/>}"
+            p="*.h"
+            echo "\${x/$p/P} \${x/"$p"/P}"
+            y="a b" w=a/b z=aaa
+            echo "\${y/ /_} \${y/a/$y} \${w//\\//:} \${z//a/aa} [\${unset/a/b}]"
+            set -- foo bar
+            echo "\${@/o/0}" "\${*//o/0}"
+        `;
+
+        const expected = [
+            "hEllo.hé hEllo.hE Xllo.hé héllo.X héllo.hé _éllo.hé",
+            "hé héo.hé hé--o.hé [héllo.hé] <héllo.hé héllo.hé>",
+            "Pé héllo.hé",
+            "a_b a b b a:b aaaaaa []",
+            "f0o bar f00 bar",
+            "",
+        ].join("\n");
+        await expectStdout(script, expected);
+    });
+
     test("special parameters", async () => {
         const script = `
             echo $# $1 $2 \${3}
