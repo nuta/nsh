@@ -420,6 +420,10 @@ pub fn read(shell: &mut Shell, argv: &[Vec<u8>]) -> Result<i32, Unwind> {
         return Ok(if io::wait_readable(0, 0) { 0 } else { 1 });
     }
 
+    // Do this before the prompt, so that an answer typed as soon as it appears
+    // is not echoed.
+    let modes = TerminalModes::set(opts.silent, opts.max_chars.is_some());
+
     // The prompt is only for a user at a terminal.
     if let Some(prompt) = &opts.prompt
         && unsafe { libc::isatty(0) } == 1
@@ -427,7 +431,6 @@ pub fn read(shell: &mut Shell, argv: &[Vec<u8>]) -> Result<i32, Unwind> {
         io::write_all(2, prompt);
     }
 
-    let modes = TerminalModes::set(opts.silent, opts.max_chars.is_some());
     let (chars, end) = read_input(&opts);
     drop(modes);
 

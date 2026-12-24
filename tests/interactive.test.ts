@@ -563,7 +563,10 @@ describe("read", () => {
     test("-n, -s, and -p on a terminal", async () => {
         await using session = await startSession();
         session.type(`read -n 2 -s -p 'Q? ' a; echo; echo "[$a]"\r`);
-        await session.waitFor("Q? ");
+
+        // Wait for the prompt after the mark of the command start, not the one
+        // in the echoed command line.
+        await session.waitFor("\x1b]133;C\x1b\\Q? ");
 
         // Two characters end the input without Enter, and are not echoed.
         session.type("xy");
