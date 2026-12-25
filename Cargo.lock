@@ -48,6 +48,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-diff"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "unicode-width",
+]
+
+[[package]]
 name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

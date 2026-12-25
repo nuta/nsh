@@ -1,3 +1,6 @@
+[workspace]
+members = ["nsh-diff"]
+
 [package]
 name = "nsh"
 version = "0.5.0"

@@ -8,17 +8,24 @@ export const PROMPT = "nsh> ";
 /// The secondary prompt (PS2) with its marks, up to where the input starts.
 export const PS2_PROMPT = "\x1b]133;A;k=s;cl=line;redraw=0\x1b\\> \x1b]133;B\x1b\\";
 
-/// An interactive nsh running on a pseudo terminal.
+export interface SessionOptions {
+    /// The program to run (default: nsh).
+    argv?: string[];
+    /// The working directory (default: a new temporary directory).
+    cwd?: string;
+}
+
+/// An interactive program, nsh by default, running on a pseudo terminal.
 export class Session {
     private output = "";
     private position = 0;
     private dir = tempDir();
     private proc: Bun.Subprocess;
 
-    constructor(env: Record<string, string | undefined>) {
+    constructor(env: Record<string, string | undefined>, options: SessionOptions = {}) {
         const decoder = new TextDecoder();
-        this.proc = Bun.spawn([NSH_BIN], {
-            cwd: this.dir.path,
+        this.proc = Bun.spawn(options.argv ?? [NSH_BIN], {
+            cwd: options.cwd ?? this.dir.path,
             env: {
                 PATH: process.env.PATH ?? "/usr/bin:/bin",
                 HOME: this.dir.path,
@@ -62,6 +69,14 @@ export class Session {
     /// Types text as is.
     type(text: string) {
         this.proc.terminal!.write(text);
+    }
+
+    resize(cols: number, rows: number) {
+        this.proc.terminal!.resize(cols, rows);
+    }
+
+    kill(signal: NodeJS.Signals) {
+        this.proc.kill(signal);
     }
 
     /// Runs a command line, and returns what was printed before the next

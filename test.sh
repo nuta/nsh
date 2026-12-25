@@ -2,8 +2,8 @@
 set -eu
 
 if [[ ! -n "${SKIP_BUILD:-}" ]]; then
-  cargo build
+  cargo build --workspace
 fi
 
-cargo test
+cargo test --workspace
 bun test --concurrent tests "$@"

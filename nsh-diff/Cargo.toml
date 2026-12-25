@@ -1,0 +1,12 @@
+[package]
+name = "nsh-diff"
+version = "0.1.0"
+authors = ["Seiya Nuta <nuta@seiya.me>"]
+edition = "2024"
+description = "A less-like diff viewer to stage changes line by line."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nuta/nsh"
+
+[dependencies]
+libc = "0.2"
+unicode-width = "0.2.3"

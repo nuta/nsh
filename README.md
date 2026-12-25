@@ -16,6 +16,16 @@ Installation
 $ cargo install nsh
 ```
 
+nsh-diff
+--------
+
+A `less`-like diff viewer, and an alternative to `git add -p`: move to a line and press <kbd>s</kbd> to stage or unstage it, or <kbd>S</kbd> for the whole block of changed lines. <kbd>n</kbd> skips the file, and <kbd>Tab</kbd> shows the list of files.
+
+```
+$ cargo install --path nsh-diff
+$ nsh-diff [pathspec...]
+```
+
 Why create a new shell?
 -----------------------
 

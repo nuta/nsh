@@ -2,7 +2,7 @@ This is a POSIX-compatible (with some Bash features) command-line shell in Rust.
 
 ## Architecture
 
-One binary crate.
+`nsh` is one binary crate.
 
 - `lexer.rs`: A pull lexer. Aliases are handled here.
 - `parser.rs`: A hand-written recursive descent parser.
@@ -10,6 +10,13 @@ One binary crate.
 - `eval.rs`, `process.rs`, `redirect.rs`, `signal.rs`, `shell.rs`: execution and shell state.
 - `builtins/`: builtin commands.
 - `prompt/`: The shell prompt rendering and the line editor. The interactive part.
+
+`nsh-diff/` is a separate binary crate: a less-like diff viewer to stage changes line by line.
+
+- `diff.rs`, `words.rs`: The histogram line diff and the word diff.
+- `file.rs`: Which changes are staged, and what the index should have.
+- `git.rs`: Runs `git`.
+- `viewer.rs`, `pane.rs`, `scroll.rs`, `stat.rs`, `paint.rs`, `input.rs`, `terminal.rs`: The pager.
 
 ## External dependencies
 
