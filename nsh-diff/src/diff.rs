@@ -9,6 +9,7 @@
 //! meaning. We then move it to where a human would put it, judging by
 //! indentation and blank lines.
 use std::collections::HashMap;
+use std::ops::Range;
 
 use crate::text::Text;
 
@@ -34,31 +35,151 @@ pub struct Change {
 /// Computes the changes between two files, in order. There is at least one
 /// common line between two changes.
 pub fn diff(old: &Text, new: &Text) -> Vec<Change> {
-    // Give the same number to the same lines.
     let mut ids = HashMap::new();
-    let mut old_ids = Vec::new();
-    for i in 0..old.len() {
-        let next_id = ids.len();
-        old_ids.push(*ids.entry(old.line(i)).or_insert(next_id));
-    }
-
-    let mut new_ids = Vec::new();
-    for i in 0..new.len() {
-        let next_id = ids.len();
-        new_ids.push(*ids.entry(new.line(i)).or_insert(next_id));
-    }
-
+    let old = Side::new(old, &mut ids);
+    let new = Side::new(new, &mut ids);
     let histogram = Histogram {
+        old: &old.ids,
+        new: &new.ids,
         heads: vec![NONE; ids.len()],
+        nexts: vec![NONE; old.ids.len()],
         counts: vec![0; ids.len()],
-        nexts: vec![NONE; old_ids.len()],
-        old: &old_ids,
-        new: &new_ids,
     };
 
     let mut changes = histogram.run();
-    slide_changes(&mut changes, old, new, &old_ids, &new_ids);
+
+    // Move insertions and deletions to the most natural position.
+    for i in 0..changes.len() {
+        let change = changes[i];
+
+        // Keep one common line between the neighbors.
+        let mut above = change.old_start;
+        if i > 0 {
+            above -= changes[i - 1].old_end + 1;
+        }
+
+        let below = match changes.get(i + 1) {
+            Some(next) => next.old_start - 1 - change.old_end,
+            None => old.ids.len() - change.old_end,
+        };
+
+        // Look at the side which has the lines.
+        let (start, best) = if change.old_start == change.old_end {
+            let lines = change.new_start..change.new_end;
+            (lines.start, new.best_start(lines, above, below))
+        } else if change.new_start == change.new_end {
+            let lines = change.old_start..change.old_end;
+            (lines.start, old.best_start(lines, above, below))
+        } else {
+            continue;
+        };
+
+        // Both sides move by the same number of lines.
+        changes[i] = Change {
+            old_start: change.old_start + best - start,
+            old_end: change.old_end + best - start,
+            new_start: change.new_start + best - start,
+            new_end: change.new_end + best - start,
+        };
+    }
+
     changes
+}
+
+/// The old or the new file.
+struct Side<'a> {
+    text: &'a Text,
+    /// The ID of each line. The same lines have the same ID.
+    ids: Vec<usize>,
+}
+
+impl<'a> Side<'a> {
+    fn new(text: &'a Text, known_ids: &mut HashMap<&'a [u8], usize>) -> Side<'a> {
+        let mut ids = Vec::new();
+        for i in 0..text.len() {
+            let next_id = known_ids.len();
+            ids.push(*known_ids.entry(text.line(i)).or_insert(next_id));
+        }
+
+        Side { text, ids }
+    }
+
+    /// Finds the most natural position to have the inserted or deleted lines,
+    /// which can move by up to `above` or `below` lines.
+    fn best_start(&self, lines: Range<usize>, above: usize, below: usize) -> usize {
+        let len = lines.len();
+        let mut first = lines.start;
+        while first > lines.start - above && self.ids[first - 1] == self.ids[first + len - 1] {
+            first -= 1;
+        }
+
+        let mut last = lines.start;
+        while last < lines.start + below && self.ids[last] == self.ids[last + len] {
+            last += 1;
+        }
+
+        // Prefer the lower one like git does.
+        let mut best = lines.start;
+        let mut best_cost = i64::MAX;
+        for start in first..=last {
+            let cost = self.boundary_cost(start) + self.boundary_cost(start + len);
+            if cost <= best_cost {
+                best = start;
+                best_cost = cost;
+            }
+        }
+
+        best
+    }
+
+    /// Returns how unnatural it is to split the text before the line `at`.
+    fn boundary_cost(&self, at: usize) -> i64 {
+        // Find the non-blank lines around the boundary.
+        let mut next = at;
+        let end = self.text.len().min(at + MAX_BLANK_LINES);
+        while next < end && self.text.is_blank(next) {
+            next += 1;
+        }
+
+        // The end of the file is a perfect boundary.
+        if next == end {
+            return 0;
+        }
+
+        // Outer blocks are better.
+        let indent = self.text.indent(next);
+        let mut cost = indent * 4;
+
+        // Do not split a block from its header or from its closing bracket.
+        for prev in (at.saturating_sub(MAX_BLANK_LINES)..at).rev() {
+            if self.text.is_blank(prev) {
+                continue;
+            }
+
+            let prev_indent = self.text.indent(prev);
+            if indent > prev_indent {
+                cost += 6;
+            }
+
+            let first_byte = self.text.line(next).trim_ascii_start()[0];
+            if indent < prev_indent || matches!(first_byte, b'}' | b')' | b']') {
+                cost += 3;
+            }
+
+            break;
+        }
+
+        // Blank lines should come at the end of a change, not at the start.
+        if self.text.is_blank(at) {
+            cost += 1;
+        }
+
+        if at > 0 && self.text.is_blank(at - 1) {
+            cost -= 2;
+        }
+
+        cost
+    }
 }
 
 struct Histogram<'a> {
@@ -236,149 +357,6 @@ impl Histogram<'_> {
 
         (run, count)
     }
-}
-
-/// Moves insertions and deletions to the most natural position.
-fn slide_changes(
-    changes: &mut [Change],
-    old: &Text,
-    new: &Text,
-    old_ids: &[usize],
-    new_ids: &[usize],
-) {
-    for i in 0..changes.len() {
-        let change = changes[i];
-        let is_insertion = change.old_start == change.old_end;
-        let is_deletion = change.new_start == change.new_end;
-
-        // Look at the side which has the lines, and keep one common line
-        // between the neighbors.
-        let (text, ids, start, end, lower, upper) = if is_insertion {
-            let lower = if i == 0 {
-                0
-            } else {
-                changes[i - 1].new_end + 1
-            };
-            let upper = match changes.get(i + 1) {
-                Some(next) => next.new_start - 1,
-                None => new.len(),
-            };
-            (new, new_ids, change.new_start, change.new_end, lower, upper)
-        } else if is_deletion {
-            let lower = if i == 0 {
-                0
-            } else {
-                changes[i - 1].old_end + 1
-            };
-            let upper = match changes.get(i + 1) {
-                Some(next) => next.old_start - 1,
-                None => old.len(),
-            };
-            (old, old_ids, change.old_start, change.old_end, lower, upper)
-        } else {
-            continue;
-        };
-
-        // Find the range where it can start.
-        let len = end - start;
-        let mut first = start;
-        while first > lower && ids[first - 1] == ids[first + len - 1] {
-            first -= 1;
-        }
-
-        let mut last = start;
-        while last + len < upper && ids[last] == ids[last + len] {
-            last += 1;
-        }
-
-        // Pick the best one. Prefer the lower one like git does.
-        let mut best = start;
-        let mut best_cost = i64::MAX;
-        for candidate in first..=last {
-            let cost = boundary_cost(text, candidate) + boundary_cost(text, candidate + len);
-            if cost <= best_cost {
-                best = candidate;
-                best_cost = cost;
-            }
-        }
-
-        // Both sides move by the same number of lines.
-        changes[i] = Change {
-            old_start: change.old_start + best - start,
-            old_end: change.old_end + best - start,
-            new_start: change.new_start + best - start,
-            new_end: change.new_end + best - start,
-        };
-    }
-}
-
-/// Returns how unnatural it is to split the text before the line `at`.
-fn boundary_cost(text: &Text, at: usize) -> i64 {
-    // Find the non-blank lines around the boundary.
-    let mut next = None;
-    for i in at..text.len().min(at + MAX_BLANK_LINES) {
-        if !is_blank(text.line(i)) {
-            next = Some(text.line(i));
-            break;
-        }
-    }
-
-    let mut prev = None;
-    for i in (at.saturating_sub(MAX_BLANK_LINES)..at).rev() {
-        if !is_blank(text.line(i)) {
-            prev = Some(text.line(i));
-            break;
-        }
-    }
-
-    // The end of the file is a perfect boundary.
-    let Some(next) = next else {
-        return 0;
-    };
-
-    // Outer blocks are better.
-    let indent = indent_width(next);
-    let mut cost = indent * 4;
-
-    // Do not split a block from its header or from its closing bracket.
-    if let Some(prev) = prev {
-        let prev_indent = indent_width(prev);
-        if indent > prev_indent {
-            cost += 6;
-        }
-
-        if indent < prev_indent || matches!(next.trim_ascii_start()[0], b'}' | b')' | b']') {
-            cost += 3;
-        }
-    }
-
-    // Blank lines should come at the end of a change, not at the start.
-    if at < text.len() && is_blank(text.line(at)) {
-        cost += 1;
-    }
-
-    if at > 0 && is_blank(text.line(at - 1)) {
-        cost -= 2;
-    }
-
-    cost
-}
-
-fn is_blank(line: &[u8]) -> bool {
-    line.trim_ascii().is_empty()
-}
-
-fn indent_width(line: &[u8]) -> i64 {
-    let mut width = 0;
-    for byte in line {
-        match byte {
-            b' ' => width += 1,
-            b'\t' => width += 8 - width % 8,
-            _ => break,
-        }
-    }
-
-    width
 }
 
 #[cfg(test)]

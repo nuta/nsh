@@ -62,7 +62,10 @@ impl Terminal {
         SIGNAL_PIPE.store(fds[1], Ordering::SeqCst);
         for signal in [libc::SIGWINCH, libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             unsafe {
-                libc::signal(signal, on_signal as *const () as libc::sighandler_t);
+                libc::signal(
+                    signal,
+                    Terminal::on_signal as *const () as libc::sighandler_t,
+                );
             }
         }
 
@@ -70,7 +73,7 @@ impl Terminal {
         // because release builds abort on panic.
         let default_hook = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            restore();
+            Terminal::restore();
             default_hook(info);
         }));
 
@@ -81,7 +84,7 @@ impl Terminal {
             return Err(io::Error::last_os_error());
         }
 
-        write(ENTER);
+        Terminal::write(ENTER);
         Ok(Terminal { signal_fd: fds[0] })
     }
 
@@ -162,50 +165,50 @@ impl Terminal {
             signal => Some(signal),
         }
     }
+
+    fn restore() {
+        if !ACTIVE.swap(false, Ordering::SeqCst) {
+            return;
+        }
+
+        Terminal::write(LEAVE);
+        if let Some(original) = ORIGINAL.get() {
+            unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, original) };
+        }
+    }
+
+    /// Only async-signal-safe functions are allowed here.
+    extern "C" fn on_signal(signal: i32) {
+        if signal == libc::SIGWINCH {
+            RESIZED.store(true, Ordering::SeqCst);
+        } else {
+            TERMINATED_BY.store(signal, Ordering::SeqCst);
+        }
+
+        let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
+        unsafe { libc::write(fd, b"!".as_ptr().cast(), 1) };
+    }
+
+    /// Writes to the terminal. Errors are ignored: reading fails too if it is
+    /// closed.
+    pub fn write(mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let n = unsafe { libc::write(1, bytes.as_ptr().cast(), bytes.len()) };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+
+                return;
+            }
+
+            bytes = &bytes[n as usize..];
+        }
+    }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        restore();
-    }
-}
-
-fn restore() {
-    if !ACTIVE.swap(false, Ordering::SeqCst) {
-        return;
-    }
-
-    write(LEAVE);
-    if let Some(original) = ORIGINAL.get() {
-        unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, original) };
-    }
-}
-
-/// Only async-signal-safe functions are allowed here.
-extern "C" fn on_signal(signal: i32) {
-    if signal == libc::SIGWINCH {
-        RESIZED.store(true, Ordering::SeqCst);
-    } else {
-        TERMINATED_BY.store(signal, Ordering::SeqCst);
-    }
-
-    let fd = SIGNAL_PIPE.load(Ordering::SeqCst);
-    unsafe { libc::write(fd, b"!".as_ptr().cast(), 1) };
-}
-
-/// Writes to the terminal. Errors are ignored: reading fails too if it is
-/// closed.
-pub fn write(mut bytes: &[u8]) {
-    while !bytes.is_empty() {
-        let n = unsafe { libc::write(1, bytes.as_ptr().cast(), bytes.len()) };
-        if n < 0 {
-            if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-                continue;
-            }
-
-            return;
-        }
-
-        bytes = &bytes[n as usize..];
+        Terminal::restore();
     }
 }

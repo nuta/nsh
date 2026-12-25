@@ -45,6 +45,15 @@ impl Style {
             Style::DeletedWord | Style::InsertedWord => "0;1;4",
         }
     }
+
+    /// Returns the style for changed words in a line of this style.
+    fn for_words(self) -> Style {
+        match self {
+            Style::Deleted => Style::DeletedWord,
+            Style::Inserted => Style::InsertedWord,
+            style => style,
+        }
+    }
 }
 
 /// A row being painted. What doesn't fit in the width is discarded.
@@ -87,8 +96,8 @@ impl Painter {
     }
 
     /// Appends text.
-    pub fn text(&mut self, text: &[u8], style: Style) {
-        for (c, width, _) in Cells::new(text) {
+    pub fn text(&mut self, text: impl AsRef<[u8]>, style: Style) {
+        for (c, width, _) in Cells::new(text.as_ref()) {
             if !self.push(c, width, style) {
                 return;
             }
@@ -116,16 +125,26 @@ impl Painter {
         self.fill(end, style);
     }
 
-    /// Appends a line of a file from the column `left`, with some words in
-    /// another style. The last column is for `>`, which tells there is more.
-    pub fn line(
-        &mut self,
-        line: &[u8],
-        left: usize,
-        style: Style,
-        words: &[Range<usize>],
-        word_style: Style,
-    ) {
+    /// Appends a checkbox, or spaces if there is nothing to stage.
+    pub fn checkbox(&mut self, staged: usize, total: usize, is_selected: bool) {
+        let checkbox = match (staged, total) {
+            (_, 0) => "   ",
+            (0, _) => "[ ]",
+            _ if staged == total => "[+]",
+            _ => "[-]",
+        };
+
+        let style = match staged {
+            _ if is_selected => Style::Cursor,
+            0 => Style::Dim,
+            _ => Style::Staged,
+        };
+        self.text(checkbox, style);
+    }
+
+    /// Appends a line of a file from the column `left`, highlighting some words.
+    /// The last column is for `>`, which tells there is more.
+    pub fn line(&mut self, line: &[u8], left: usize, style: Style, words: &[Range<usize>]) {
         let end = self.width.saturating_sub(1);
         let mut column = 0;
         let mut word = 0;
@@ -147,7 +166,7 @@ impl Painter {
             }
 
             let in_word = word < words.len() && words[word].start <= offset;
-            let style = if in_word { word_style } else { style };
+            let style = if in_word { style.for_words() } else { style };
             if is_cut {
                 self.push(' ', 1, style);
             } else {
@@ -268,7 +287,7 @@ mod tests {
 
     fn paint(line: &[u8], width: usize, left: usize) -> String {
         let mut painter = Painter::new(width, true);
-        painter.line(line, left, Style::Plain, &[], Style::Plain);
+        painter.line(line, left, Style::Plain, &[]);
         painter.finish()
     }
 
@@ -311,7 +330,7 @@ mod tests {
     #[test]
     fn highlights_words() {
         let mut painter = Painter::new(80, true);
-        painter.line(b"a bc d", 0, Style::Inserted, &[2..4], Style::InsertedWord);
+        painter.line(b"a bc d", 0, Style::Inserted, &[2..4]);
         assert_eq!(
             painter.finish(),
             "\x1b[0;32ma \x1b[0;7;32mbc\x1b[0;32m d\x1b[0m"

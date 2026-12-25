@@ -104,6 +104,15 @@ pub struct Row {
     pub line: usize,
 }
 
+/// Which changes are staged.
+#[derive(Clone)]
+pub struct Staged {
+    special: bool,
+    /// For each line. Unchanged lines are always false.
+    old: Vec<bool>,
+    new: Vec<bool>,
+}
+
 pub struct File {
     pub path: Vec<u8>,
     /// What the changes are from: HEAD, or the index if `has_other_staged`.
@@ -118,10 +127,7 @@ pub struct File {
     changes: Vec<Change>,
     items: Vec<Item>,
     special: Special,
-    special_staged: bool,
-    /// Whether each line is staged. Unchanged lines are always false.
-    old_staged: Vec<bool>,
-    new_staged: Vec<bool>,
+    pub staged: Staged,
     /// The changed words in modified lines.
     old_words: HashMap<usize, Vec<Range<usize>>>,
     new_words: HashMap<usize, Vec<Range<usize>>>,
@@ -193,9 +199,11 @@ impl File {
             changes: diff::diff(&old, &new),
             items: Vec::new(),
             special,
-            special_staged: false,
-            old_staged: vec![false; old.len()],
-            new_staged: vec![false; new.len()],
+            staged: Staged {
+                special: false,
+                old: vec![false; old.len()],
+                new: vec![false; new.len()],
+            },
             old_words: HashMap::new(),
             new_words: HashMap::new(),
             old,
@@ -211,15 +219,16 @@ impl File {
     /// lines is staged, the new line must come before the second old line.
     fn build_items(&mut self) {
         let mut pos = 0;
-        for change in &self.changes {
+        for i in 0..self.changes.len() {
+            let change = self.changes[i];
             for i in pos..change.old_start {
                 self.items.push(Item::Keep(i));
             }
 
             let mut old = change.old_start;
             let mut new = change.new_start;
-            for pair in words::pair_lines(change, &self.old, &self.new) {
-                push_change(&mut self.items, old..pair.old, new..pair.new);
+            for pair in words::pair_lines(&change, &self.old, &self.new) {
+                self.push_changed_lines(old..pair.old, new..pair.new);
                 self.items.push(Item::Delete(pair.old));
                 self.items.push(Item::Insert(pair.new));
                 old = pair.old + 1;
@@ -228,12 +237,23 @@ impl File {
                 self.new_words.insert(pair.new, pair.new_words);
             }
 
-            push_change(&mut self.items, old..change.old_end, new..change.new_end);
+            self.push_changed_lines(old..change.old_end, new..change.new_end);
             pos = change.old_end;
         }
 
         for i in pos..self.old.len() {
             self.items.push(Item::Keep(i));
+        }
+    }
+
+    /// Appends lines which are not modified ones: old lines come first.
+    fn push_changed_lines(&mut self, old: Range<usize>, new: Range<usize>) {
+        for i in old {
+            self.items.push(Item::Delete(i));
+        }
+
+        for i in new {
+            self.items.push(Item::Insert(i));
         }
     }
 
@@ -249,25 +269,21 @@ impl File {
             return true;
         }
 
-        if self.special == Special::Whole {
-            // An intent-to-add entry (`git add -N`) is an empty file.
-            let Some(index) = index else {
-                return false;
-            };
-
-            return self.base.is_none() && index.content.is_empty();
-        }
-
         let Some(index) = index else {
             return false;
         };
+
+        // An intent-to-add entry (`git add -N`) is an empty file.
+        if self.special == Special::Whole {
+            return self.base.is_none() && index.content.is_empty();
+        }
 
         if index.is_symlink() != (self.partial_mode() == "120000") {
             return false;
         }
 
         if self.special == Special::Mode && Some(&index.entry.mode) == mode_of(&self.work) {
-            self.special_staged = true;
+            self.staged.special = true;
         }
 
         // A line may have gotten a newline in `content`. Prefer exact matches.
@@ -338,8 +354,8 @@ impl File {
 
             match self.items[i] {
                 Item::Keep(_) => {}
-                Item::Delete(line) => self.old_staged[line] = !present,
-                Item::Insert(line) => self.new_staged[line] = present,
+                Item::Delete(line) => self.staged.old[line] = !present,
+                Item::Insert(line) => self.staged.new[line] = present,
             }
 
             if present {
@@ -363,8 +379,8 @@ impl File {
         for item in &self.items {
             let present = match item {
                 Item::Keep(_) => true,
-                Item::Delete(line) => !self.old_staged[*line],
-                Item::Insert(line) => self.new_staged[*line],
+                Item::Delete(line) => !self.staged.old[*line],
+                Item::Insert(line) => self.staged.new[*line],
             };
 
             if !present {
@@ -384,15 +400,15 @@ impl File {
 
     /// The file mode when a part of the changes is staged.
     fn partial_mode(&self) -> &str {
-        let mode = match mode_of(&self.base) {
-            Some(mode) if !self.special_staged => Some(mode),
-            Some(mode) => mode_of(&self.work).or(Some(mode)),
-            None => mode_of(&self.work),
+        let (first, second) = if self.staged.special {
+            (&self.work, &self.base)
+        } else {
+            (&self.base, &self.work)
         };
 
-        match mode {
-            Some(mode) => mode,
-            None => "100644",
+        match (first, second) {
+            (Some(entry), _) | (None, Some(entry)) => &entry.mode,
+            (None, None) => "100644",
         }
     }
 
@@ -416,14 +432,14 @@ impl File {
     /// Returns the number of staged changes and all changes.
     pub fn count_staged(&self) -> (usize, usize) {
         let mut staged = 0;
-        for value in self.old_staged.iter().chain(&self.new_staged) {
+        for value in self.staged.old.iter().chain(&self.staged.new) {
             staged += *value as usize;
         }
 
         let (inserted, deleted) = self.count_lines();
         let mut total = inserted + deleted;
         if self.special != Special::None {
-            staged += self.special_staged as usize;
+            staged += self.staged.special as usize;
             total += 1;
         }
 
@@ -445,27 +461,27 @@ impl File {
     /// Returns whether the change is staged, or None if it is not a change.
     pub fn is_staged(&self, row: &Row) -> Option<bool> {
         match row.kind {
-            RowKind::Special => Some(self.special_staged),
-            RowKind::Delete => Some(self.old_staged[row.line]),
-            RowKind::Insert => Some(self.new_staged[row.line]),
+            RowKind::Special => Some(self.staged.special),
+            RowKind::Delete => Some(self.staged.old[row.line]),
+            RowKind::Insert => Some(self.staged.new[row.line]),
             _ => None,
         }
     }
 
     pub fn set_staged(&mut self, row: &Row, staged: bool) {
         match row.kind {
-            RowKind::Special => self.special_staged = staged,
-            RowKind::Delete => self.old_staged[row.line] = staged,
-            RowKind::Insert => self.new_staged[row.line] = staged,
+            RowKind::Special => self.staged.special = staged,
+            RowKind::Delete => self.staged.old[row.line] = staged,
+            RowKind::Insert => self.staged.new[row.line] = staged,
             _ => {}
         }
     }
 
     fn set_all_staged(&mut self, staged: bool) {
-        self.special_staged = staged && self.special != Special::None;
+        self.staged.special = staged && self.special != Special::None;
         for change in &self.changes {
-            self.old_staged[change.old_start..change.old_end].fill(staged);
-            self.new_staged[change.new_start..change.new_end].fill(staged);
+            self.staged.old[change.old_start..change.old_end].fill(staged);
+            self.staged.new[change.new_start..change.new_end].fill(staged);
         }
     }
 
@@ -592,17 +608,6 @@ fn mode_of(entry: &Option<Entry>) -> Option<&String> {
     }
 }
 
-/// Appends lines which are not modified ones: old lines come first.
-fn push_change(items: &mut Vec<Item>, old: Range<usize>, new: Range<usize>) {
-    for i in old {
-        items.push(Item::Delete(i));
-    }
-
-    for i in new {
-        items.push(Item::Insert(i));
-    }
-}
-
 /// Compares lines. Unless `exact`, `actual` may have an extra newline.
 fn same_line(line: &[u8], actual: &[u8], exact: bool) -> bool {
     line == actual || (!exact && actual.strip_suffix(b"\n") == Some(line))
@@ -698,8 +703,8 @@ mod tests {
     fn finds_what_is_staged() {
         let file = file("a\nb\nc\n", "a\nb\nx\nc\n", "a\nx\ny\nc\n");
         assert!(!file.has_other_staged);
-        assert_eq!(file.old_staged, [false, false, false]);
-        assert_eq!(file.new_staged, [false, true, false, false]);
+        assert_eq!(file.staged.old, [false, false, false]);
+        assert_eq!(file.staged.new, [false, true, false, false]);
     }
 
     #[test]
@@ -716,7 +721,7 @@ mod tests {
         let mut file = File::new(b"f".to_vec(), base.clone(), base, version("100755", "b\n"));
         assert_eq!(file.count_staged(), (0, 3));
 
-        file.special_staged = true;
+        file.staged.special = true;
         let Target::Partial { mode, content } = file.target() else {
             panic!("not partial");
         };

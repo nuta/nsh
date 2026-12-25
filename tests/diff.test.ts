@@ -340,6 +340,20 @@ describe("moving", () => {
         expect(repo.git("status", "--short")).toBe(" M a\nM  b\nM  c\n");
     });
 
+    test("skipping a file goes to its first change", async () => {
+        // Long enough to have the second file at the top of the screen.
+        using repo = new Repo({});
+        const lines = Array.from({ length: 60 }, (_, i) => `line ${i}\n`);
+        repo.write({ a: lines.join(""), b: lines.join("") });
+        repo.git("add", "-N", "a", "b");
+        await repo.stage([["ns", "Staged 1 change"]]);
+        expect(repo.staged("b")).toBe("line 0\n");
+
+        // The same when opening it from the list.
+        await repo.stage([["\tj\rs", "Unstaged 1 change"]]);
+        expect(repo.staged("b")).toBe("");
+    });
+
     test("tells there are no more blocks", async () => {
         using repo = new Repo({ f: "a\n" });
         repo.write({ f: "b\n" });

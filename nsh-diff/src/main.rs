@@ -4,11 +4,13 @@ use std::ffi::OsString;
 use std::process::exit;
 
 mod diff;
+mod document;
 mod file;
 mod git;
 mod input;
 mod paint;
 mod pane;
+mod screen;
 mod scroll;
 mod stat;
 mod terminal;

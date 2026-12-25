@@ -3,19 +3,19 @@ use std::ops::Range;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::document::Document;
 use crate::file::File;
 use crate::file::Row;
 use crate::file::RowKind;
 use crate::git::Changes;
-use crate::git::Error;
 use crate::git::Git;
 use crate::input::Event;
 use crate::input::Parser;
 use crate::paint::Painter;
 use crate::paint::Style;
 use crate::pane::Pane;
+use crate::screen::Screen;
 use crate::stat::Stat;
-use crate::terminal;
 use crate::terminal::Terminal;
 use crate::terminal::Wake;
 
@@ -64,9 +64,7 @@ enum View {
 
 pub struct Viewer {
     git: Git,
-    files: Vec<File>,
-    /// The rows in the diff view.
-    rows: Vec<Row>,
+    document: Document,
     view: View,
     diff: Pane,
     list: Pane,
@@ -75,11 +73,7 @@ pub struct Viewer {
     left: usize,
     message: String,
     columns: usize,
-    /// The number of rows to show changes.
-    height: usize,
-    /// The rows on the screen now, and what was the top row then.
-    screen: Vec<String>,
-    screen_top: usize,
+    screen: Screen,
     use_color: bool,
 }
 
@@ -87,8 +81,7 @@ impl Viewer {
     pub fn new(git: Git, changes: Changes, use_color: bool) -> Viewer {
         let mut viewer = Viewer {
             git,
-            files: Vec::new(),
-            rows: Vec::new(),
+            document: Document::new(Vec::new()),
             view: View::Diff,
             diff: Pane::new(),
             list: Pane::new(),
@@ -96,13 +89,11 @@ impl Viewer {
             left: 0,
             message: String::new(),
             columns: 0,
-            height: 1,
-            screen: Vec::new(),
-            screen_top: 0,
+            screen: Screen::new(),
             use_color,
         };
         viewer.set_changes(changes);
-        viewer.jump_to_block(true);
+        viewer.show_file(0);
 
         // Start from the top. The window size is not known yet.
         viewer.diff.scroller.scroll_to(0);
@@ -115,19 +106,14 @@ impl Viewer {
             self.message = format!("Skipped {} files with conflicts", changes.num_unmerged);
         }
 
-        self.files = changes.files;
-        self.rows.clear();
-        for (i, file) in self.files.iter().enumerate() {
-            file.push_rows(i, &mut self.rows);
-        }
-
-        self.resize_panes();
+        self.document = Document::new(changes.files);
+        self.update_layout(self.diff.height());
     }
 
-    fn resize_panes(&mut self) {
-        self.diff.resize(self.rows.len(), self.height);
-        self.list.resize(self.files.len(), self.height);
-        self.stat = Stat::new(&self.files, self.columns);
+    fn update_layout(&mut self, height: usize) {
+        self.diff.resize(self.document.rows.len(), height);
+        self.list.resize(self.document.files.len(), height);
+        self.stat = Stat::new(&self.document.files, self.columns);
     }
 
     /// Returns what the screen shows.
@@ -147,14 +133,11 @@ impl Viewer {
 
     fn resize(&mut self, terminal: &Terminal) {
         let (columns, rows) = terminal.size();
+        let height = rows.saturating_sub(FOOTER_ROWS).max(1);
         self.columns = columns;
-        self.height = rows.saturating_sub(FOOTER_ROWS).max(1);
-        self.resize_panes();
-
-        // Draw everything again.
-        terminal::write(b"\x1b[0m\x1b[2J");
-        self.screen = vec![String::new(); self.height + FOOTER_ROWS];
-        self.screen_top = self.pane().scroller.top();
+        self.update_layout(height);
+        self.screen.clear(height + FOOTER_ROWS);
+        self.screen.set_top(self.pane().scroller.top());
     }
 
     /// Handles events until the user quits.
@@ -220,88 +203,34 @@ impl Viewer {
     /// Returns false to quit.
     fn handle_event(&mut self, event: Event) -> bool {
         self.message.clear();
-        let page = self.height as i64;
-        let len = self.pane().len() as i64;
-        let view = self.view;
-        let pane = self.pane_mut();
-        match event {
-            Event::WheelUp => pane.scroll(-1),
-            Event::WheelDown => pane.scroll(1),
-            Event::Enter if view == View::List => self.open_file(),
-            Event::ShiftDown if view == View::Diff => {
-                if !self.jump_to_block(true) {
-                    self.message = "This is the last block".to_string();
-                }
-            }
-            Event::ShiftUp if view == View::Diff => {
-                if !self.jump_to_block(false) {
-                    self.message = "This is the first block".to_string();
-                }
-            }
-            Event::Char('n') if view == View::Diff => {
-                if !self.jump_to_file(true) {
-                    self.message = "This is the last file".to_string();
-                }
-            }
-            Event::Char('N' | 'p') if view == View::Diff => {
-                if !self.jump_to_file(false) {
-                    self.message = "This is the first file".to_string();
-                }
-            }
-            Event::Char('j') | Event::Down | Event::Enter if view == View::Diff => {
-                self.move_to_change(true);
-            }
-            Event::Char('k') | Event::Up if view == View::Diff => self.move_to_change(false),
-            Event::Char('j' | 'n') | Event::Down | Event::ShiftDown | Event::Enter => {
-                pane.move_cursor(1);
-            }
-            Event::Char('k' | 'N' | 'p') | Event::Up | Event::ShiftUp => pane.move_cursor(-1),
-            Event::Char(' ' | 'f') | Event::PageDown => pane.scroll_page(page),
-            Event::Char('b') | Event::PageUp => pane.scroll_page(-page),
-            Event::Char('d') => pane.scroll_page((page / 2).max(1)),
-            Event::Char('u') => pane.scroll_page(-(page / 2).max(1)),
-            Event::Char('g') | Event::Home => pane.scroll_page(-len),
-            Event::Char('G') | Event::End => pane.scroll_page(len),
-            _ => {
-                // Show the result of other keys at once.
-                pane.scroller.finish();
-                return self.handle_command(event);
-            }
+        if self.handle_motion(event) {
+            return true;
         }
 
-        self.snap_cursor();
-        true
-    }
-
-    fn handle_command(&mut self, event: Event) -> bool {
+        // Show the result of other keys at once.
+        self.pane_mut().scroller.finish();
         match (self.view, event) {
             (_, Event::Char('q') | Event::CtrlC) => return false,
             (_, Event::Char('R' | 'r')) => self.reload(),
-            (_, Event::Tab) => self.switch_view(),
-            (View::Diff, Event::Left) => self.left = self.left.saturating_sub(HORIZONTAL_STEP),
-            (View::Diff, Event::Right) => self.left += HORIZONTAL_STEP,
-            (View::Diff, Event::Char('s')) => {
-                let line = self.line_at(self.diff.cursor);
-                if self.toggle(line.clone())
-                    && let Some(next) = self.next_change(line.end)
-                {
-                    self.diff.cursor = next;
-                    self.diff.show_cursor();
+            (View::Diff, Event::Tab) => self.show_list(),
+            (View::List, Event::Tab) => self.set_view(View::Diff),
+            (View::List, Event::Enter) => self.open_file(),
+            (View::List, Event::Char('s' | 'a')) => {
+                if self.toggle(self.document.file(self.list.cursor)) {
+                    self.list.move_cursor(1);
                 }
             }
+            (View::Diff, Event::Left) => self.left = self.left.saturating_sub(HORIZONTAL_STEP),
+            (View::Diff, Event::Right) => self.left += HORIZONTAL_STEP,
+            (View::Diff, Event::Char('s')) => self.toggle_line(),
             (View::Diff, Event::Char('S')) => {
-                if self.toggle(self.block_at(self.diff.cursor)) {
+                if self.toggle(self.document.block_at(self.diff.cursor)) {
                     self.jump_to_block(true);
                 }
             }
             (View::Diff, Event::Char('a')) => {
-                if self.toggle(self.file_at(self.diff.cursor)) {
+                if self.toggle(self.document.file(self.current_file())) {
                     self.jump_to_file(true);
-                }
-            }
-            (View::List, Event::Char('s' | 'a')) => {
-                if self.toggle(self.file_at(self.file_row(self.list.cursor))) {
-                    self.list.move_cursor(1);
                 }
             }
             _ => {}
@@ -310,36 +239,82 @@ impl Viewer {
         true
     }
 
-    /// Switches between the diff and the list of files.
-    fn switch_view(&mut self) {
-        if self.view == View::List {
-            self.set_view(View::Diff);
-            return;
+    /// Handles keys to move around. Returns false for other keys.
+    fn handle_motion(&mut self, event: Event) -> bool {
+        let pane = self.pane_mut();
+        let len = pane.len() as i64;
+        let page = pane.height() as i64;
+        let half = (page / 2).max(1);
+        match event {
+            Event::WheelUp => pane.scroll(-1),
+            Event::WheelDown => pane.scroll(1),
+            Event::Char(' ' | 'f') | Event::PageDown => pane.scroll_page(page),
+            Event::Char('b') | Event::PageUp => pane.scroll_page(-page),
+            Event::Char('d') => pane.scroll_page(half),
+            Event::Char('u') => pane.scroll_page(-half),
+            Event::Char('g') | Event::Home => pane.scroll_page(-len),
+            Event::Char('G') | Event::End => pane.scroll_page(len),
+            _ if self.view == View::Diff => return self.handle_diff_motion(event),
+            _ => return self.handle_list_motion(event),
         }
 
-        // Start from the file we are looking at.
-        if let Some(row) = self.rows.get(self.diff.cursor) {
-            self.list.cursor = row.file;
-            self.list.show_cursor();
-            self.list.scroller.finish();
+        if self.view == View::Diff {
+            self.snap_cursor();
         }
 
-        self.set_view(View::List);
+        true
+    }
+
+    fn handle_list_motion(&mut self, event: Event) -> bool {
+        match event {
+            Event::Char('j' | 'n') | Event::Down | Event::ShiftDown => self.list.move_cursor(1),
+            Event::Char('k' | 'N' | 'p') | Event::Up | Event::ShiftUp => self.list.move_cursor(-1),
+            _ => return false,
+        }
+
+        true
+    }
+
+    fn handle_diff_motion(&mut self, event: Event) -> bool {
+        let (moved, message) = match event {
+            Event::Char('j') | Event::Down | Event::Enter => {
+                self.move_to_change(true);
+                return true;
+            }
+            Event::Char('k') | Event::Up => {
+                self.move_to_change(false);
+                return true;
+            }
+            Event::ShiftDown => (self.jump_to_block(true), "This is the last block"),
+            Event::ShiftUp => (self.jump_to_block(false), "This is the first block"),
+            Event::Char('n') => (self.jump_to_file(true), "This is the last file"),
+            Event::Char('N' | 'p') => (self.jump_to_file(false), "This is the first file"),
+            _ => return false,
+        };
+
+        if !moved {
+            self.message = message.to_string();
+        }
+
+        true
     }
 
     fn set_view(&mut self, view: View) {
         self.view = view;
 
         // It is another list. Do not scroll the rows on the screen.
-        self.screen_top = self.pane().scroller.top();
+        self.screen.set_top(self.pane().scroller.top());
+    }
+
+    /// Shows the list of files, from the file we are looking at.
+    fn show_list(&mut self) {
+        self.list.set_cursor(self.current_file());
+        self.list.scroller.finish();
+        self.set_view(View::List);
     }
 
     /// Shows the diff of the file selected in the list.
     fn open_file(&mut self) {
-        if self.files.is_empty() {
-            return;
-        }
-
         self.show_file(self.list.cursor);
         self.diff.scroller.finish();
         self.set_view(View::Diff);
@@ -358,85 +333,83 @@ impl Viewer {
         }
     }
 
+    /// Returns the file at the cursor in the diff.
+    fn current_file(&self) -> usize {
+        match self.document.rows.get(self.diff.cursor) {
+            Some(row) => row.file,
+            None => 0,
+        }
+    }
+
     /// Moves to the first change in the file, with the file name at the top.
     fn show_file(&mut self, file: usize) {
-        let start = self.file_row(file);
-        self.diff.cursor = start;
-        if let Some(change) = self.next_change(start) {
-            self.diff.cursor = change;
-        }
-
-        self.diff.scroller.scroll_to(start);
-        if self.diff.cursor >= self.diff.scroller.target() + self.height {
-            self.diff.show_cursor();
+        let start = self.document.file(file).start;
+        if let Some(change) = self.document.next_change(start) {
+            self.diff.show_from(start, change);
         }
     }
 
     /// Moves to the next or previous file. Returns false if there is none.
     fn jump_to_file(&mut self, forward: bool) -> bool {
-        let Some(row) = self.rows.get(self.diff.cursor) else {
-            return false;
-        };
-
-        let file = row.file;
+        let file = self.current_file();
+        let start = self.document.file(file).start;
         if forward {
-            if file + 1 == self.files.len() {
+            if file + 1 >= self.document.files.len() {
                 return false;
             }
 
             self.show_file(file + 1);
-            return true;
-        }
-
-        // Go to the start of this file first if we are in the middle.
-        if self.next_change(self.file_row(file)) != Some(self.diff.cursor) {
+        } else if self.document.next_change(start) != Some(self.diff.cursor) {
+            // Go to the start of this file first if we are in the middle.
             self.show_file(file);
-            return true;
-        }
-
-        if file == 0 {
+        } else if file > 0 {
+            self.show_file(file - 1);
+        } else {
             return false;
         }
 
-        self.show_file(file - 1);
         true
     }
 
-    /// Returns the first change at the row or below it.
-    fn next_change(&self, row: usize) -> Option<usize> {
-        for i in row..self.rows.len() {
-            if self.is_change(i) {
-                return Some(i);
-            }
-        }
+    /// Moves to the start of the next or previous block. Returns false if there
+    /// is none.
+    fn jump_to_block(&mut self, forward: bool) -> bool {
+        let current = self.document.block_at(self.diff.cursor);
+        let target = if forward {
+            self.document.next_change(current.end)
+        } else if self.diff.cursor > current.start {
+            // Go to the start of this block first if we are in the middle.
+            Some(current.start)
+        } else {
+            self.document.prev_change(current.start)
+        };
 
-        None
-    }
+        let Some(target) = target else {
+            return false;
+        };
 
-    fn is_change(&self, row: usize) -> bool {
-        match self.rows.get(row) {
-            Some(row) => self.files[row.file].is_staged(row).is_some(),
-            None => false,
-        }
+        let block = self.document.block_at(target);
+        self.diff
+            .show_rows(block, ROWS_ABOVE_BLOCK, ROWS_BELOW_BLOCK);
+        true
     }
 
     /// Moves the cursor to the next or previous line which can be staged.
     fn move_to_change(&mut self, forward: bool) {
-        let mut row = self.diff.cursor;
-        loop {
-            // No more changes. Scroll to show what is around the last one.
-            if row >= self.rows.len() || (row == 0 && !forward) {
-                self.diff.scroll(if forward { 1 } else { -1 });
-                return;
-            }
+        let target = if forward {
+            self.document.next_change(self.diff.cursor + 1)
+        } else {
+            self.document.prev_change(self.diff.cursor)
+        };
 
-            row = if forward { row + 1 } else { row - 1 };
-            if self.is_change(row) {
-                self.diff.cursor = row;
-                self.diff.show_cursor();
-                return;
-            }
+        if let Some(row) = target {
+            self.diff.set_cursor(row);
+            return;
         }
+
+        // No more changes. Scroll to show what is around the last one.
+        self.diff.scroll(if forward { 1 } else { -1 });
+        self.snap_cursor();
     }
 
     /// Moves the cursor to the nearest line which can be staged, without
@@ -446,7 +419,7 @@ impl Viewer {
         let (first, last) = self.diff.cursor_range();
         for distance in 0..=last - first {
             for row in [cursor + distance, cursor.saturating_sub(distance)] {
-                if row >= first && row <= last && self.is_change(row) {
+                if row >= first && row <= last && self.document.is_change(row) {
                     self.diff.cursor = row;
                     return;
                 }
@@ -454,156 +427,43 @@ impl Viewer {
         }
     }
 
-    /// Moves the cursor to the start of the next or previous block. Returns
-    /// false if there is none.
-    fn jump_to_block(&mut self, forward: bool) -> bool {
-        let current = self.block_at(self.diff.cursor);
-        let mut target = current.start;
-        if forward {
-            let Some(next) = self.next_change(current.end) else {
-                return false;
-            };
+    /// Stages or unstages the line at the cursor, and moves to the next one.
+    fn toggle_line(&mut self) {
+        let row = self.diff.cursor;
+        let end = (row + 1).min(self.document.rows.len());
+        if self.toggle(row..end)
+            && let Some(next) = self.document.next_change(end)
+        {
+            self.diff.set_cursor(next);
+        }
+    }
 
-            target = next;
-        } else if self.diff.cursor == current.start {
-            while target > 0 {
-                target -= 1;
-                if self.is_change(target) {
-                    break;
-                }
-            }
-
-            if !self.is_change(target) || target == current.start {
+    /// Stages or unstages the rows. Returns true if something has changed.
+    fn toggle(&mut self, rows: Range<usize>) -> bool {
+        let toggled = match self.document.toggle(rows, &self.git) {
+            Ok(toggled) => toggled,
+            Err(err) => {
+                self.message = err.to_string();
                 return false;
             }
-        }
+        };
 
-        // Show the whole block if possible, with what comes above and below.
-        let block = self.block_at(target);
-        self.diff.cursor = block.start;
-        let start = block.start.saturating_sub(ROWS_ABOVE_BLOCK);
-        let end = (block.end + ROWS_BELOW_BLOCK).min(self.rows.len());
-        if end > self.diff.scroller.target() + self.height {
-            self.diff.scroller.scroll_to((end - self.height).min(start));
-        }
-
-        if start < self.diff.scroller.target() {
-            self.diff.scroller.scroll_to(start);
-        }
-
-        self.diff.show_cursor();
-        true
-    }
-
-    /// Returns the row where the file starts.
-    fn file_row(&self, file: usize) -> usize {
-        for (i, row) in self.rows.iter().enumerate() {
-            if row.file == file {
-                return i;
-            }
-        }
-
-        0
-    }
-
-    /// Returns the rows of the file at the row.
-    fn file_at(&self, row: usize) -> Range<usize> {
-        if self.rows.is_empty() {
-            return 0..0;
-        }
-
-        let mut start = row;
-        while start > 0 && self.rows[start].kind != RowKind::File {
-            start -= 1;
-        }
-
-        let mut end = start;
-        while end < self.rows.len() && self.rows[end].kind != RowKind::Separator {
-            end += 1;
-        }
-
-        start..end
-    }
-
-    /// Returns the rows of the block at the row: changes next to each other,
-    /// with no other rows between them. It is empty if the row is not a change.
-    fn block_at(&self, row: usize) -> Range<usize> {
-        let mut start = row;
-        while start > 0 && self.is_change(row) && self.is_change(start - 1) {
-            start -= 1;
-        }
-
-        let mut end = row;
-        while self.is_change(end) {
-            end += 1;
-        }
-
-        start..end
-    }
-
-    fn line_at(&self, row: usize) -> Range<usize> {
-        row..(row + 1).min(self.rows.len())
-    }
-
-    /// Returns the number of staged changes and all changes in the rows.
-    fn count_staged(&self, range: Range<usize>) -> (usize, usize) {
-        let mut staged = 0;
-        let mut total = 0;
-        for row in &self.rows[range] {
-            if let Some(is_staged) = self.files[row.file].is_staged(row) {
-                staged += is_staged as usize;
-                total += 1;
-            }
-        }
-
-        (staged, total)
-    }
-
-    /// Stages the changes in the rows, which are in the same file. Unstages
-    /// them if all of them are staged. Returns false on failure.
-    fn toggle(&mut self, range: Range<usize>) -> bool {
-        let (staged, total) = self.count_staged(range.clone());
-        if total == 0 {
+        if toggled.count == 0 {
             self.message = "No changes here to stage".to_string();
             return false;
         }
 
-        let stage = staged < total;
-        let rows = &self.rows[range];
-        let file = &mut self.files[rows[0].file];
-        let mut originals = Vec::new();
-        for row in rows {
-            originals.push(file.is_staged(row));
-            file.set_staged(row, stage);
-        }
-
-        let Err(err) = self.git.write(file) else {
-            let count = if stage { total - staged } else { total };
-            let plural = if count == 1 { "" } else { "s" };
-            let action = if stage { "Staged" } else { "Unstaged" };
-            self.message = format!("{} {} change{}", action, count, plural);
-            return true;
-        };
-
-        // The index is not updated. Show what it has.
-        for (row, original) in rows.iter().zip(originals) {
-            if let Some(original) = original {
-                file.set_staged(row, original);
-            }
-        }
-
-        self.message = match err {
-            Error::Git(message) => format!("git: {}", message),
-            err => err.to_string(),
-        };
-        false
+        let action = if toggled.staged { "Staged" } else { "Unstaged" };
+        let plural = if toggled.count == 1 { "" } else { "s" };
+        self.message = format!("{} {} change{}", action, toggled.count, plural);
+        true
     }
 
-    /// Updates the screen, only where it has changed.
     fn draw(&mut self) {
         let top = self.pane().scroller.top();
+        let height = self.pane().height();
         let mut rows = Vec::new();
-        for i in top..top + self.height {
+        for i in top..top + height {
             rows.push(match self.view {
                 View::Diff => self.paint_diff_row(i),
                 View::List => self.paint_list_row(i),
@@ -612,210 +472,122 @@ impl Viewer {
 
         rows.push(self.paint_status());
         rows.push(self.paint_keys());
-
-        // Let the terminal move the rows which are still visible.
-        let mut out = String::new();
-        let distance = top.abs_diff(self.screen_top);
-        if distance > 0 && distance < self.height {
-            out += &format!("\x1b[1;{}r", self.height);
-            let body = &mut self.screen[..self.height];
-            if top > self.screen_top {
-                out += &format!("\x1b[{}S", distance);
-                body.rotate_left(distance);
-                body[self.height - distance..].fill(String::new());
-            } else {
-                out += &format!("\x1b[{}T", distance);
-                body.rotate_right(distance);
-                body[..distance].fill(String::new());
-            }
-
-            out += "\x1b[r";
-        }
-
-        for (i, row) in rows.iter().enumerate() {
-            if *row != self.screen[i] {
-                out += &format!("\x1b[{};1H{}\x1b[K", i + 1, row);
-            }
-        }
-
-        self.screen = rows;
-        self.screen_top = top;
-        if !out.is_empty() {
-            // Show the whole frame at once (synchronized output).
-            terminal::write(format!("\x1b[?2026h{}\x1b[?2026l", out).as_bytes());
-        }
-    }
-
-    /// Paints a checkbox, or spaces if there is nothing to stage.
-    fn paint_checkbox(&self, painter: &mut Painter, staged: usize, total: usize, selected: bool) {
-        let checkbox = match (staged, total) {
-            (_, 0) => "   ",
-            (0, _) => "[ ]",
-            _ if staged == total => "[+]",
-            _ => "[-]",
-        };
-
-        let style = if selected {
-            Style::Cursor
-        } else if staged > 0 {
-            Style::Staged
-        } else {
-            Style::Dim
-        };
-        painter.text(checkbox.as_bytes(), style);
+        self.screen.draw(rows, height, top);
     }
 
     fn paint_list_row(&self, index: usize) -> String {
         let mut painter = Painter::new(self.columns, self.use_color);
-        let Some(file) = self.files.get(index) else {
+        let Some(file) = self.document.files.get(index) else {
             return painter.finish();
         };
 
-        let selected = index == self.list.cursor;
+        let is_selected = index == self.list.cursor;
         let (staged, total) = file.count_staged();
-        self.paint_checkbox(&mut painter, staged, total, selected);
+        painter.checkbox(staged, total, is_selected);
 
         // The path and the number of lines.
-        let path_style = if selected { Style::Bold } else { Style::Plain };
+        let path_style = if is_selected {
+            Style::Bold
+        } else {
+            Style::Plain
+        };
         let (inserted, deleted) = file.count_lines();
         let count = if file.is_whole() {
             "-".to_string()
         } else {
             (inserted + deleted).to_string()
         };
-        painter.text(b" ", Style::Plain);
-        painter.column(&file.path, self.stat.path_width, path_style);
-        painter.text(b" | ", Style::Dim);
         let count_width = self.stat.count_width;
-        painter.text(format!("{:>count_width$} ", count).as_bytes(), Style::Plain);
+        painter.text(" ", Style::Plain);
+        painter.column(&file.path, self.stat.path_width, path_style);
+        painter.text(" | ", Style::Dim);
+        painter.text(format!("{:>count_width$} ", count), Style::Plain);
 
         // The bar to compare the files with each other.
         let (inserted, deleted) = self.stat.bar(inserted, deleted);
-        painter.text("+".repeat(inserted).as_bytes(), Style::Inserted);
-        painter.text("-".repeat(deleted).as_bytes(), Style::Deleted);
+        painter.text("+".repeat(inserted), Style::Inserted);
+        painter.text("-".repeat(deleted), Style::Deleted);
         self.paint_file_status(&mut painter, file);
         painter.finish()
     }
 
     fn paint_diff_row(&self, index: usize) -> String {
         let mut painter = Painter::new(self.columns, self.use_color);
-        let Some(row) = self.rows.get(index) else {
+        let Some(row) = self.document.rows.get(index) else {
             return painter.finish();
         };
 
-        let file = &self.files[row.file];
-        let selected = index == self.diff.cursor;
+        let file = &self.document.files[row.file];
+        let is_selected = index == self.diff.cursor;
 
         // Draw a line between files, but not after the last one.
-        if row.kind == RowKind::Separator && !selected {
-            if index + 1 < self.rows.len() {
+        if row.kind == RowKind::Separator && !is_selected {
+            if index + 1 < self.document.rows.len() {
                 painter.rule(Style::Dim);
             }
 
             return painter.finish();
         }
 
-        let (staged, total) = self.count_staged(self.line_at(index));
-        self.paint_checkbox(&mut painter, staged, total, selected);
+        let (staged, total) = self.document.count_staged(index..index + 1);
+        painter.checkbox(staged, total, is_selected);
 
         // The line number.
-        let has_number = !matches!(
-            row.kind,
-            RowKind::File | RowKind::Special | RowKind::Separator
-        );
-        let number = if has_number {
-            (row.line + 1).to_string()
-        } else {
-            String::new()
+        let number = match row.kind {
+            RowKind::File | RowKind::Special | RowKind::Separator => String::new(),
+            _ => (row.line + 1).to_string(),
         };
-
         let digits = file.last_line_number().to_string().len();
-        let number_style = if selected { Style::Cursor } else { Style::Dim };
-        painter.text(format!(" {:>digits$} ", number).as_bytes(), number_style);
+        let number_style = if is_selected {
+            Style::Cursor
+        } else {
+            Style::Dim
+        };
+        painter.text(format!(" {:>digits$} ", number), number_style);
 
-        let words = file.changed_words(row);
         match row.kind {
             RowKind::Separator => painter.rule(Style::Dim),
             RowKind::File => self.paint_file(&mut painter, file),
-            RowKind::Special => {
-                painter.text(file.describe_special().as_bytes(), Style::Plain);
-            }
+            RowKind::Special => painter.text(file.describe_special(), Style::Plain),
             RowKind::Heading => {
-                painter.text(b"@@ ", Style::Heading);
+                painter.text("@@ ", Style::Heading);
                 painter.text(file.heading(row), Style::Heading);
             }
-            RowKind::Context => {
-                painter.text(b"  ", Style::Plain);
-                self.paint_line(
-                    &mut painter,
-                    file.line(row),
-                    Style::Plain,
-                    &[],
-                    Style::Plain,
-                );
-            }
-            RowKind::Delete => {
-                painter.text(b"- ", Style::Deleted);
-                let line = file.line(row);
-                self.paint_line(
-                    &mut painter,
-                    line,
-                    Style::Deleted,
-                    words,
-                    Style::DeletedWord,
-                );
-            }
-            RowKind::Insert => {
-                painter.text(b"+ ", Style::Inserted);
-                let line = file.line(row);
-                self.paint_line(
-                    &mut painter,
-                    line,
-                    Style::Inserted,
-                    words,
-                    Style::InsertedWord,
-                );
-            }
+            RowKind::Context => self.paint_line(&mut painter, row, "  ", Style::Plain),
+            RowKind::Delete => self.paint_line(&mut painter, row, "- ", Style::Deleted),
+            RowKind::Insert => self.paint_line(&mut painter, row, "+ ", Style::Inserted),
         }
 
         painter.finish()
     }
 
-    fn paint_line(
-        &self,
-        painter: &mut Painter,
-        line: &[u8],
-        style: Style,
-        words: &[Range<usize>],
-        word_style: Style,
-    ) {
-        match line.strip_suffix(b"\n") {
-            Some(line) => painter.line(line, self.left, style, words, word_style),
-            None => {
-                painter.line(line, self.left, style, words, word_style);
-                painter.text(b" (no newline at end of file)", Style::Dim);
-            }
+    fn paint_line(&self, painter: &mut Painter, row: &Row, sign: &str, style: Style) {
+        let file = &self.document.files[row.file];
+        let line = file.line(row);
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        painter.text(sign, style);
+        painter.line(text, self.left, style, file.changed_words(row));
+        if text.len() == line.len() {
+            painter.text(" (no newline at end of file)", Style::Dim);
         }
     }
 
     fn paint_file(&self, painter: &mut Painter, file: &File) {
-        painter.text(&file.path, Style::Bold);
         let (inserted, deleted) = file.count_lines();
-        painter.text(format!("  +{}", inserted).as_bytes(), Style::Inserted);
-        painter.text(format!(" -{}", deleted).as_bytes(), Style::Deleted);
+        painter.text(&file.path, Style::Bold);
+        painter.text(format!("  +{}", inserted), Style::Inserted);
+        painter.text(format!(" -{}", deleted), Style::Deleted);
         self.paint_file_status(painter, file);
         if file.has_other_staged {
-            painter.text(
-                b"  (edited after staging: older staged changes are hidden)",
-                Style::Dim,
-            );
+            let note = "  (edited after staging: older staged changes are hidden)";
+            painter.text(note, Style::Dim);
         }
     }
 
     /// Paints whether the file is new or deleted. Most files are neither.
     fn paint_file_status(&self, painter: &mut Painter, file: &File) {
         if let Some(status) = file.status() {
-            painter.text(format!("  {}", status).as_bytes(), Style::Dim);
+            painter.text(format!("  {}", status), Style::Dim);
         }
     }
 
@@ -823,35 +595,32 @@ impl Viewer {
         let mut painter = Painter::new(self.columns, self.use_color);
 
         // The right half: the staged changes and the position.
-        let (staged, total) = self.count_staged(0..self.rows.len());
         let pane = self.pane();
-        let bottom = (pane.scroller.target() + pane.height()).min(pane.len());
-        let percent = (bottom * 100).checked_div(pane.len()).unwrap_or(100);
+        let (staged, total) = self.document.count_staged(0..self.document.rows.len());
         let right = format!(
             " {}/{} staged  {}/{}  {}% ",
             staged,
             total,
             (pane.cursor + 1).min(pane.len()),
             pane.len(),
-            percent
+            pane.percent()
         );
 
         // The left half: the message or the file name.
-        painter.text(b" ", Style::Bar);
-        let file = match (self.view, self.rows.get(self.diff.cursor)) {
-            (View::Diff, Some(row)) => self.files.get(row.file),
-            (View::Diff, None) => None,
-            (View::List, _) => self.files.get(self.list.cursor),
+        let file = match self.view {
+            View::Diff => self.current_file(),
+            View::List => self.list.cursor,
         };
 
-        match (self.message.lines().next(), file) {
-            (Some(message), _) => painter.text(message.as_bytes(), Style::Bar),
+        painter.text(" ", Style::Bar);
+        match (self.message.lines().next(), self.document.files.get(file)) {
+            (Some(message), _) => painter.text(message, Style::Bar),
             (None, Some(file)) => painter.text(&file.path, Style::Bar),
-            (None, None) => painter.text(b"No changes", Style::Bar),
+            (None, None) => painter.text("No changes", Style::Bar),
         }
 
         painter.fill(self.columns.saturating_sub(right.len()), Style::Bar);
-        painter.text(right.as_bytes(), Style::Bar);
+        painter.text(right, Style::Bar);
         painter.fill(self.columns, Style::Bar);
         painter.finish()
     }
@@ -864,8 +633,8 @@ impl Viewer {
         };
 
         for (key, description) in keys {
-            painter.text(key.as_bytes(), Style::Bar);
-            painter.text(format!(" {}  ", description).as_bytes(), Style::Plain);
+            painter.text(key, Style::Bar);
+            painter.text(format!(" {}  ", description), Style::Plain);
         }
 
         painter.finish()

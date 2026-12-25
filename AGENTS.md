@@ -15,8 +15,9 @@ This is a POSIX-compatible (with some Bash features) command-line shell in Rust.
 
 - `diff.rs`, `words.rs`: The histogram line diff and the word diff.
 - `file.rs`: Which changes are staged, and what the index should have.
+- `document.rs`: All files as a list of rows. Finds files and blocks in it.
 - `git.rs`: Runs `git`.
-- `viewer.rs`, `pane.rs`, `scroll.rs`, `stat.rs`, `paint.rs`, `input.rs`, `terminal.rs`: The pager.
+- `viewer.rs`, `pane.rs`, `screen.rs`, `scroll.rs`, `stat.rs`, `paint.rs`, `input.rs`, `terminal.rs`: The pager.
 
 ## External dependencies
 

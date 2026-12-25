@@ -1,4 +1,6 @@
 //! A scrollable list of rows with a cursor.
+use std::ops::Range;
+
 use crate::scroll::Scroller;
 
 /// The number of rows to keep above and below the cursor.
@@ -42,6 +44,12 @@ impl Pane {
         self.scroller.finish();
     }
 
+    /// Returns how far the bottom of the screen is, in percent.
+    pub fn percent(&self) -> usize {
+        let bottom = (self.scroller.target() + self.height).min(self.len);
+        (bottom * 100).checked_div(self.len).unwrap_or(100)
+    }
+
     fn last(&self) -> usize {
         self.len.saturating_sub(1)
     }
@@ -81,12 +89,42 @@ impl Pane {
     }
 
     pub fn move_cursor(&mut self, rows: i64) {
-        self.cursor = (self.cursor as i64 + rows).clamp(0, self.last() as i64) as usize;
+        self.set_cursor((self.cursor as i64 + rows).clamp(0, self.last() as i64) as usize);
+    }
+
+    /// Moves the cursor, scrolling the screen if needed.
+    pub fn set_cursor(&mut self, row: usize) {
+        self.cursor = row;
         self.show_cursor();
     }
 
+    /// Moves the cursor to the first one of the rows. Shows all of them if
+    /// possible, with some rows above and below.
+    pub fn show_rows(&mut self, rows: Range<usize>, above: usize, below: usize) {
+        let start = rows.start.saturating_sub(above);
+        let end = (rows.end + below).min(self.len);
+        if end > self.scroller.target() + self.height {
+            self.scroller.scroll_to((end - self.height).min(start));
+        }
+
+        if start < self.scroller.target() {
+            self.scroller.scroll_to(start);
+        }
+
+        self.set_cursor(rows.start);
+    }
+
+    /// Moves the cursor to the row, with another row at the top.
+    pub fn show_from(&mut self, top: usize, cursor: usize) {
+        self.scroller.scroll_to(top);
+        self.cursor = cursor;
+        if cursor >= self.scroller.target() + self.height {
+            self.show_cursor();
+        }
+    }
+
     /// Scrolls to where the cursor is visible.
-    pub fn show_cursor(&mut self) {
+    fn show_cursor(&mut self) {
         let margin = self.margin();
         let top = self.scroller.target();
         if self.cursor < top + margin {

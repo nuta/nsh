@@ -1,5 +1,5 @@
 //! Reads from and writes to a Git repository by running `git`.
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -104,18 +104,18 @@ impl Git {
         let unstaged = self.raw_diff(false)?;
 
         // Look for files we don't support.
-        let mut unmerged = BTreeMap::new();
-        let mut paths = BTreeMap::new();
+        let mut unmerged = BTreeSet::new();
+        let mut paths = BTreeSet::new();
         for (path, change) in staged.iter().chain(&unstaged) {
             if change.status == b'U' {
-                unmerged.insert(path, ());
+                unmerged.insert(path);
             } else if change.old.mode != SUBMODULE_MODE && change.new_mode != SUBMODULE_MODE {
-                paths.insert(path, ());
+                paths.insert(path);
             }
         }
 
-        for path in unmerged.keys() {
-            paths.remove(path);
+        for path in &unmerged {
+            paths.remove(*path);
         }
 
         let mut changes = Changes {
@@ -128,7 +128,7 @@ impl Git {
         }
 
         let mut unstaged_paths = Vec::new();
-        for path in paths.keys() {
+        for path in &paths {
             if unstaged.contains_key(*path) {
                 unstaged_paths.extend_from_slice(path);
                 unstaged_paths.push(0);
@@ -138,7 +138,7 @@ impl Git {
         let index_entries = self.index_entries(&self.index, None)?;
         let work_entries = self.work_entries(&unstaged_paths)?;
         let mut objects = Objects::new(self.command(&["cat-file", "--batch"]))?;
-        for path in paths.keys() {
+        for path in &paths {
             let index = index_entries.get(*path);
             let work = match unstaged.get(*path) {
                 Some(_) => work_entries.get(*path),

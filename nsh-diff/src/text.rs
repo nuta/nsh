@@ -32,6 +32,24 @@ impl Text {
         let start = if index == 0 { 0 } else { self.ends[index - 1] };
         &self.bytes[start..self.ends[index]]
     }
+
+    pub fn is_blank(&self, index: usize) -> bool {
+        self.line(index).trim_ascii().is_empty()
+    }
+
+    /// Returns the width of the spaces at the start of a line.
+    pub fn indent(&self, index: usize) -> i64 {
+        let mut width = 0;
+        for byte in self.line(index) {
+            match byte {
+                b' ' => width += 1,
+                b'\t' => width += 8 - width % 8,
+                _ => break,
+            }
+        }
+
+        width
+    }
 }
 
 #[cfg(test)]
