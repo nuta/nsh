@@ -48,8 +48,14 @@ describe("signals", () => {
 
     test("wait returns the status of a job reported as done", async () => {
         await using session = await startSession();
-        await session.command("(exit 5) &");
-        expect(await session.command("sleep 0.1")).toContain("Done");
+
+        // The job may end at any time. Show prompts until one of them reports it.
+        let output = await session.command("(exit 5) &");
+        for (let i = 0; i < 30 && !output.includes("Done"); i++) {
+            output += await session.command("sleep 0.1");
+        }
+
+        expect(output).toContain("Done(5)");
         expect(await session.command("wait $!; echo status=$?")).toContain("status=5\n");
     });
 
